@@ -698,8 +698,14 @@ static int extract_mime_part(const char *headers, size_t header_length,
             (void)network_html_to_text(text, text_length, output, capacity);
         else {
             size_t copy_size = text_length < capacity - 1 ? text_length : capacity - 1;
-            memcpy(output, text, copy_size);
-            output[copy_size] = '\0';
+            size_t used = 0;
+            for (size_t i = 0; i < copy_size && used + 1 < capacity; ++i) {
+                unsigned char ch = (unsigned char)text[i];
+                if (ch == '\r') continue;
+                output[used++] = (ch < 0x20 && ch != '\n' && ch != '\t') || ch == 0x7f
+                    ? ' ' : (char)ch;
+            }
+            output[used] = '\0';
         }
         if (utf8 != NULL) g_free(utf8);
         free(decoded);

@@ -114,7 +114,7 @@ void test_network_mime_text_decode(void)
     char output[512];
     (void)network_extract_text_body(message, sizeof(message) - 1,
                                     output, sizeof(output));
-    assert(strcmp(output, "Ol\xc3\xa1, a\xc3\xa7\xc3\xa3o correta.\r\n") == 0);
+    assert(strcmp(output, "Ol\xc3\xa1, a\xc3\xa7\xc3\xa3o correta.\n") == 0);
 }
 
 void test_network_mime_large_body(void)
@@ -143,5 +143,5 @@ void test_network_mime_imap_wrapper(void)
     char output[128];
     (void)network_extract_text_body(response, sizeof(response) - 1,
                                     output, sizeof(output));
-    assert(strcmp(output, "Texto da mensagem\r\n") == 0);
+    assert(strcmp(output, "Texto da mensagem\n") == 0);
 }

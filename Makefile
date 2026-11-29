@@ -7,7 +7,7 @@ LDFLAGS ?=
 LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlite3 libcurl json-c libsecret-1 openssl)
 LDLIBS += -pthread
 TARGET := build/mailcli
-SOURCES := src/main.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c
+SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 TEST_TARGET := build/test_storage
 PREFIX ?= $(HOME)/.local
@@ -43,6 +43,17 @@ test: $(TEST_TARGET) $(TARGET)
 	./$(TARGET) account-add --help >/dev/null
 	./$(TARGET) oauth-client --help >/dev/null
 	./$(TARGET) login --help >/dev/null
+	./$(TARGET) folders --help >/dev/null
+	./$(TARGET) contacts --help >/dev/null
+	./$(TARGET) inbox --help >/dev/null
+	./$(TARGET) search --help >/dev/null
+	./$(TARGET) read --help >/dev/null
+	./$(TARGET) act --help >/dev/null
+	./$(TARGET) attachments --help >/dev/null
+	./$(TARGET) send --help >/dev/null
+	./$(TARGET) reply --help >/dev/null
+	./$(TARGET) forward --help >/dev/null
+	./$(TARGET) draft --help >/dev/null
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(BINDIR)"

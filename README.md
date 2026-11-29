@@ -25,6 +25,8 @@ make test
 
 O cliente sincroniza, lista, abre, pesquisa e organiza mensagens por IMAP; envia, responde e encaminha por SMTP; mantém cache local SQLite; gerencia rascunhos e contatos recentes; e transfere anexos de até 10 MiB por arquivo. A TUI suporta teclado e mouse, múltiplas contas e sincronização em segundo plano. OAuth integrado cobre Gmail, Microsoft pessoal e Yandex. Caixa unificada não faz parte do escopo. O Proton Bridge foi excluído. Consulte [provedores e limitações de autorização](docs/PROVEDORES.md) e [atalhos e utilização](docs/UTILIZACAO.md).
 
+O modo CLI também permite listar pastas e mensagens, filtrar por categoria e estado, pesquisar no servidor, ler mensagens completas, alterar sinalização/leitura, baixar anexos, enviar, responder, encaminhar e consultar ou salvar rascunhos. A ajuda fica em `mailcli --help` e `mailcli COMANDO --help`.
+
 ## Contribuição
 
 Contribuições são bem-vindas. Antes de propor alterações, consulte `docs/` para decisões e escopo. Inclua descrição clara das mudanças e testes executados; não envie credenciais, mensagens ou bancos de dados pessoais.

@@ -1174,7 +1174,7 @@ static void account_form(sqlite3 *db, int *account_count)
             result = storage_account_add(db, &account);
             if (result == 0) {
                 (*account_count)++;
-                mvprintw(13, 2, "Conta cadastrada. Revise servidores antes de usar login.");
+                draw_clipped(13, 2, "Conta cadastrada sem senha. No primeiro acesso, use a credencial do provedor ou OAuth.", COLS - 4);
             } else {
                 mvprintw(13, 2, "Não foi possível cadastrar. Talvez este e-mail já esteja registrado.");
             }
@@ -1205,7 +1205,7 @@ static void draw_login_screen(int rows, int cols)
     attrset(COLOR_PAIR(UI_PAIR_ACCENT) | A_BOLD);
     mvaddstr(2, 2, "Entrar no correio");
     attrset(COLOR_PAIR(UI_PAIR_MUTED));
-    draw_clipped(3, 2, "Senhas guardadas no cofre criptografado do sistema.", cols - 4);
+    draw_clipped(3, 2, "A conta não cria uma senha local. No primeiro acesso, informe a credencial do provedor.", cols - 4);
     if (rows < 12 || cols < 50) {
         draw_clipped(rows / 2, 2, "Aumente o terminal para pelo menos 50 por 12.", cols - 4);
         draw_clipped(rows - 1, 1, "Q sair", cols - 2);
@@ -1580,7 +1580,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
     } else if (strcmp(mode, "password") != 0 && saved_password != 0 &&
                session->oauth_client_id[0] != '\0') {
         char choice[8] = {0};
-        mvaddstr(8, 2, "Primeiro acesso: 1 senha protegida, 2 autorização OAuth");
+        mvaddstr(8, 2, "1 senha do e-mail (salvar)  2 OAuth");
         mvaddstr(9, 2, "Escolha (1/2): "); refresh(); echo();
         int choice_result = getnstr(choice, (int)sizeof(choice) - 1);
         noecho();
@@ -1661,7 +1661,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
             }
         }
         if (session->secret[0] == '\0') {
-            if (prompt_secret(8, "Senha da conta: ", password, sizeof(password)) != 0) {
+            if (prompt_secret(8, "Senha do provedor: ", password, sizeof(password)) != 0) {
                 secure_clear(password, sizeof(password));
                 draw_notice(10, "Entrada cancelada."); refresh(); (void)getch(); return -1;
             }

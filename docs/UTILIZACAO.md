@@ -12,6 +12,32 @@ make
 
 `make` e `make all` compilam e instalam `mailcli` em `~/.local/bin`. Esse diretório precisa estar no `PATH`. Para escolher outro destino, use `make all PREFIX=/caminho`.
 
+## Uso pela linha de comando
+
+`mailcli --help` mostra os comandos e `mailcli COMANDO --help` mostra as opções de cada operação. O CLI reutiliza as contas e credenciais protegidas que já foram configuradas para a TUI; na primeira utilização, solicita a senha ou conclui o OAuth no terminal/navegador.
+
+```sh
+mailcli folders pessoa@gmail.com
+mailcli contacts pessoa@gmail.com
+mailcli inbox pessoa@gmail.com --category principal --limit 50
+mailcli inbox pessoa@gmail.com --offline
+mailcli search pessoa@gmail.com fatura --folder INBOX
+mailcli read pessoa@gmail.com 12345 --folder INBOX
+mailcli act pessoa@gmail.com 12345 sinalizar
+mailcli attachments pessoa@gmail.com 12345 --output ~/Downloads
+mailcli send pessoa@gmail.com --to destino@example.net --subject "Assunto" --body "Texto"
+mailcli send pessoa@gmail.com --to destino@example.net --subject "Assunto" --body-file mensagem.txt --attachment arquivo.pdf
+mailcli reply pessoa@gmail.com 12345 --body "Obrigado pelo retorno."
+mailcli forward pessoa@gmail.com 12345 destino@example.net --body "Segue a mensagem."
+mailcli draft pessoa@gmail.com show
+mailcli draft pessoa@gmail.com send
+mailcli draft pessoa@gmail.com save destino@example.net "Assunto" "Texto do rascunho" arquivo.pdf
+mailcli draft pessoa@gmail.com send
+mailcli draft pessoa@gmail.com save destino@example.net "Assunto" "Texto do rascunho" arquivo.pdf
+```
+
+O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-search TERMO` filtra o cache já baixado; `search` executa uma busca remota na pasta indicada. Se a rede falhar durante `inbox`, o CLI tenta exibir a cópia local disponível. As ações aceitas por `act` são `ler`, `nao-lida`, `sinalizar`, `dessinalizar`, `excluir` e `arquivar`.
+
 ## Aparência
 
 A TUI usa por padrão a paleta escura Ukiyo-e das configurações locais do TFM e do Neovim. Para usar a paleta Mahiro, inicie com `MAILCLI_THEME=mahiro mailcli`; `MAILCLI_THEME=ukiyoe` seleciona explicitamente a paleta padrão. As cores são aproximadas para a paleta disponível no terminal.
@@ -25,7 +51,7 @@ mailcli login pessoa@gmail.com
 mailcli account-remove pessoa@gmail.com
 ```
 
-Ao iniciar a TUI, selecione uma conta cadastrada com as setas e pressione Enter. Também é possível clicar uma vez na conta e duas vezes para entrar. Na primeira entrada, digite a senha; após a autenticação, o mailcli tenta guardá-la no cofre criptografado do sistema. Nas próximas execuções, basta selecionar a conta. Para contas OAuth, o token de renovação guardado no cofre atualiza o acesso sem abrir o navegador novamente. `A` cadastra uma conta. A barra lateral oferece Caixa de entrada, Sinalizados, Adiados, Enviados, Rascunhos, Compras, Importantes, Programados, Todos os e-mails, Spam e Lixeira. Pastas dependem dos nomes e recursos anunciados pelo servidor; Adiados e Programados aparecem quando a conta os fornece. Rascunhos locais abrem no editor. As categorias `1` a `6` alternam entre Principal, Social, Promoções, Atualizações, Fóruns e Compras; cada categoria mostra até 50 mensagens recentes. A sincronização baixa cabeçalhos primeiro; o corpo da mensagem é carregado ao abri-la. Compras é classificada pelos rótulos do Gmail ou por palavras de pedido no assunto. Nos demais provedores, as categorias usam regras locais de cabeçalhos e remetente. Clique na barra lateral para navegar, clique numa mensagem para selecioná-la e dê dois cliques para abrir. A roda do mouse move a seleção. Na lista, `/` filtra remetentes, assuntos, datas e corpos já carregados; depois pressione `G` para pesquisar no servidor IMAP pelo texto e mostrar até 300 resultados recentes. `U` mostra somente não lidas e `V` somente sinalizadas (os filtros podem ser combinados); `F` escolhe uma pasta IMAP; `L` atualiza a lista ou repete a busca remota; Enter abre a mensagem; `C` escreve; `S` troca de conta e `Q` sai. A TUI também verifica novas mensagens a cada dois minutos enquanto está na lista normal. Senhas e segredos são digitados sem exibição e usam TLS com validação de certificado.
+Ao iniciar a TUI, selecione uma conta cadastrada com as setas e pressione Enter. Também é possível clicar uma vez na conta e duas vezes para entrar. Cadastrar a conta não define uma senha do MailCLI: no primeiro acesso, informe a senha usada pelo provedor de e-mail (alguns exigem uma senha específica de aplicativo) ou configure OAuth. Depois de autenticar com senha, o MailCLI tenta guardá-la no cofre criptografado do sistema; nas próximas execuções, basta selecionar a conta. Para contas OAuth, o token de renovação guardado no cofre atualiza o acesso sem abrir o navegador novamente. `A` cadastra uma conta. A barra lateral oferece Caixa de entrada, Sinalizados, Adiados, Enviados, Rascunhos, Compras, Importantes, Programados, Todos os e-mails, Spam e Lixeira. Pastas dependem dos nomes e recursos anunciados pelo servidor; Adiados e Programados aparecem quando a conta os fornece. Rascunhos locais abrem no editor. As categorias `1` a `6` alternam entre Principal, Social, Promoções, Atualizações, Fóruns e Compras; cada categoria mostra até 50 mensagens recentes. A sincronização baixa cabeçalhos primeiro; o corpo da mensagem é carregado ao abri-la. Compras é classificada pelos rótulos do Gmail ou por palavras de pedido no assunto. Nos demais provedores, as categorias usam regras locais de cabeçalhos e remetente. Clique na barra lateral para navegar, clique numa mensagem para selecioná-la e dê dois cliques para abrir. A roda do mouse move a seleção. Na lista, `/` filtra remetentes, assuntos, datas e corpos já carregados; depois pressione `G` para pesquisar no servidor IMAP pelo texto e mostrar até 300 resultados recentes. `U` mostra somente não lidas e `V` somente sinalizadas (os filtros podem ser combinados); `F` escolhe uma pasta IMAP; `L` atualiza a lista ou repete a busca remota; Enter abre a mensagem; `C` escreve; `S` troca de conta e `Q` sai. A TUI também verifica novas mensagens a cada dois minutos enquanto está na lista normal. Senhas e segredos são digitados sem exibição e usam TLS com validação de certificado.
 
 Na lista, `R` alterna lida/não lida, `*` sinaliza, `D` marca para exclusão e `E` arquiva. Na leitura, `R` responde, `F` encaminha e `A` baixa os anexos para uma pasta existente. Os nomes são sanitizados e os arquivos são criados sem sobrescrever itens existentes; cada anexo pode ter até 10 MiB. A composição salva automaticamente destinatário, assunto, texto e caminho de um anexo local; Esc guarda o rascunho. Atualmente, cada mensagem aceita um anexo. Tab completa contatos usados recentemente. A sincronização periódica roda em segundo plano e mostra um aviso temporário quando encontra novas mensagens.
 
