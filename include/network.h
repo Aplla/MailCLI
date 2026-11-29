@@ -1,0 +1,73 @@
+#ifndef MAILCLI_NETWORK_H
+#define MAILCLI_NETWORK_H
+
+#include "storage.h"
+#include <stddef.h>
+
+typedef enum {
+    MAIL_ACTION_MARK_READ,
+    MAIL_ACTION_MARK_UNREAD,
+    MAIL_ACTION_STAR,
+    MAIL_ACTION_UNSTAR,
+    MAIL_ACTION_DELETE,
+    MAIL_ACTION_ARCHIVE
+} MailMessageAction;
+
+static inline int network_imap_fetch_item_valid(int completed, int transport_ok, int cached,
+                                                int response_failed, int response_available)
+{
+    return completed && transport_ok &&
+        (cached || (!response_failed && response_available));
+}
+
+MailCategory network_classify_message_category(const char *headers, size_t header_length,
+                                                const char *from, const char *subject,
+                                                int gmail_extensions);
+size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity);
+
+int network_imap_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
+int network_smtp_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
+int network_imap_fetch_recent(const Account *account, const char *username, const char *secret,
+                              int oauth2, MailMessage *messages, size_t capacity,
+                              size_t *message_count, unsigned long *uidvalidity,
+                              char *error, size_t error_size);
+int network_imap_fetch_recent_cached(const Account *account, const char *username, const char *secret,
+                                    int oauth2, const MailMessage *cached_messages,
+                                    size_t cached_count, unsigned long cached_uidvalidity,
+                                    MailMessage *messages, size_t capacity,
+                                    size_t *message_count, unsigned long *uidvalidity,
+                                    char *error, size_t error_size);
+int network_imap_fetch_mailbox_cached(const Account *account, const char *username, const char *secret,
+                                    int oauth2, const char *mailbox, const MailMessage *cached_messages,
+                                    size_t cached_count, unsigned long cached_uidvalidity,
+                                    MailMessage *messages, size_t capacity, size_t *message_count,
+                                    unsigned long *uidvalidity, char *error, size_t error_size);
+int network_imap_fetch_message(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, unsigned long uid,
+                               MailMessage *message, char *error, size_t error_size);
+int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
+                                int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
+                                char *error, size_t error_size);
+int network_imap_download_attachments(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char filenames[][256], size_t capacity,
+                                size_t *count, char *error, size_t error_size);
+int network_smtp_send(const Account *account, const char *username, const char *secret,
+                      int oauth2, const char *recipient, const char *subject,
+                      const char *body, char *error, size_t error_size);
+int network_smtp_send_threaded(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *recipient, const char *subject,
+                               const char *body, const char *in_reply_to,
+                               char *error, size_t error_size);
+int network_smtp_send_full(const Account *account, const char *username, const char *secret,
+                           int oauth2, const char *recipient, const char *subject,
+                           const char *body, const char *in_reply_to,
+                           const char *attachment_path, char *error, size_t error_size);
+int network_imap_message_action(const Account *account, const char *username, const char *secret,
+                               int oauth2, unsigned long uid, MailMessageAction action,
+                               char *error, size_t error_size);
+int network_imap_message_action_mailbox(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, unsigned long uid, MailMessageAction action,
+                               char *error, size_t error_size);
+
+#endif

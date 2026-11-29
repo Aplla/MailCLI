@@ -1,0 +1,170 @@
+#define _POSIX_C_SOURCE 200809L
+#include "storage.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+void test_provider_detection(void);
+void test_network_input_validation(void);
+void test_network_fetch_cache_validation(void);
+void test_network_message_categories(void);
+void test_network_html_to_text(void);
+
+static void test_v2_schema_migration(void)
+{
+    char path[] = "/tmp/mailcli-v2-migration-XXXXXX";
+    int fd = mkstemp(path);
+    sqlite3 *legacy = NULL;
+    sqlite3 *db = NULL;
+    int count = -1;
+    assert(fd >= 0);
+    close(fd);
+    assert(sqlite3_open(path, &legacy) == SQLITE_OK);
+    assert(sqlite3_exec(legacy,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,"
+        "imap_host TEXT NOT NULL,imap_port INTEGER NOT NULL,smtp_host TEXT NOT NULL,smtp_port INTEGER NOT NULL,"
+        "provider INTEGER NOT NULL DEFAULT 0,imap_security INTEGER NOT NULL DEFAULT 1,smtp_security INTEGER NOT NULL DEFAULT 1);"
+        "PRAGMA user_version=2;", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(legacy);
+    assert(storage_open(&db, path) == 0);
+    assert(storage_account_count(db, &count) == 0 && count == 0);
+    sqlite3_close(db);
+    unlink(path);
+    {
+        char sidecar[sizeof(path) + 8];
+        (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
+        unlink(sidecar);
+        (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path);
+        unlink(sidecar);
+    }
+}
+
+static void test_v3_oauth_migration(void)
+{
+    char path[] = "/tmp/mailcli-v3-migration-XXXXXX";
+    int fd = mkstemp(path); sqlite3 *legacy = NULL, *db = NULL; int count = -1;
+    assert(fd >= 0); close(fd);
+    assert(sqlite3_open(path, &legacy) == SQLITE_OK);
+    assert(sqlite3_exec(legacy,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,"
+        "imap_host TEXT NOT NULL,imap_port INTEGER NOT NULL,smtp_host TEXT NOT NULL,smtp_port INTEGER NOT NULL,"
+        "provider INTEGER NOT NULL DEFAULT 0,imap_security INTEGER NOT NULL DEFAULT 1,smtp_security INTEGER NOT NULL DEFAULT 1,"
+        "tls_ca_file TEXT NOT NULL DEFAULT ''); PRAGMA user_version=3;", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(legacy);
+    assert(storage_open(&db, path) == 0);
+    assert(storage_account_count(db, &count) == 0 && count == 0);
+    sqlite3_close(db); unlink(path);
+    { char sidecar[sizeof(path) + 8];
+      (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path); unlink(sidecar);
+      (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path); unlink(sidecar); }
+}
+
+int main(void)
+{
+    char path[] = "/tmp/mailcli-storage-test-XXXXXX";
+    int fd = mkstemp(path);
+    sqlite3 *db = NULL;
+    int count = -1;
+    Account loaded = {0};
+    char email_buffer[256], imap_buffer[256], smtp_buffer[256], ca_buffer[512];
+    MailMessage input_messages[2] = {{0}}, output_messages[4] = {{0}};
+    size_t output_count = 0, contact_count = 0;
+    unsigned long uidvalidity = 0;
+    char draft_recipient[256], draft_subject[513], draft_body[8193];
+    char draft_reply_to[256], draft_attachment[512];
+    char contacts[5][256] = {{0}};
+    Account account = {"dev@example.org", "Developer", "imap.example.org", 993, "smtp.example.org", 465,
+                       MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, "", ""};
+    test_provider_detection();
+    test_network_input_validation();
+    test_network_fetch_cache_validation();
+    test_network_message_categories();
+    test_network_html_to_text();
+    test_v2_schema_migration();
+    test_v3_oauth_migration();
+    assert(fd >= 0);
+    close(fd);
+    assert(storage_open(&db, path) == 0);
+    assert(storage_account_count(db, &count) == 0 && count == 0);
+    assert(storage_account_add(db, &account) == 0);
+    assert(storage_account_set_ca_file(db, account.email, path) == 0);
+    input_messages[0].uid = 23;
+    (void)snprintf(input_messages[0].from, sizeof(input_messages[0].from), "sender@example.net");
+    (void)snprintf(input_messages[0].subject, sizeof(input_messages[0].subject), "Mensagem de teste");
+    (void)snprintf(input_messages[0].date, sizeof(input_messages[0].date), "Mon, 01 Jan 2024 10:00:00 +0000");
+    (void)snprintf(input_messages[0].body, sizeof(input_messages[0].body), "Conteúdo local");
+    input_messages[0].is_read = 1;
+    input_messages[0].is_starred = 1;
+    input_messages[0].category = MAIL_CATEGORY_UPDATES;
+    (void)snprintf(input_messages[0].message_id, sizeof(input_messages[0].message_id), "<m23@example.net>");
+    input_messages[1] = input_messages[0];
+    input_messages[1].uid = 7;
+    input_messages[1].category = MAIL_CATEGORY_SOCIAL;
+    (void)snprintf(input_messages[1].subject, sizeof(input_messages[1].subject), "Outra mensagem");
+    assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 111,
+        input_messages, 2) == 0);
+    input_messages[0].uid = 52;
+    input_messages[0].category = MAIL_CATEGORY_PROMOTIONS;
+    (void)snprintf(input_messages[0].subject, sizeof(input_messages[0].subject), "Mensagem arquivada");
+    assert(storage_messages_save_recent_mailbox(db, account.email, "Arquivo", 222,
+        input_messages, 1) == 0);
+    assert(storage_messages_load_recent_mailbox(db, account.email, "INBOX",
+        output_messages, 4, &output_count, &uidvalidity) == 0);
+    assert(uidvalidity == 111 && output_count == 2);
+    assert(output_messages[0].uid == 23 && output_messages[0].is_read && output_messages[0].is_starred);
+    assert(output_messages[0].category == MAIL_CATEGORY_UPDATES);
+    assert(strcmp(output_messages[0].message_id, "<m23@example.net>") == 0);
+    assert(storage_messages_load_recent_mailbox(db, account.email, "Arquivo",
+        output_messages, 4, &output_count, &uidvalidity) == 0);
+    assert(uidvalidity == 222 && output_count == 1 && output_messages[0].uid == 52);
+    assert(output_messages[0].category == MAIL_CATEGORY_PROMOTIONS);
+    input_messages[0].uid = 53;
+    input_messages[0].category = MAIL_CATEGORY_PURCHASES;
+    assert(storage_messages_save_recent_mailbox(db, account.email, "Compras", 333,
+        input_messages, 1) == 0);
+    assert(storage_messages_load_recent_mailbox(db, account.email, "Compras",
+        output_messages, 4, &output_count, &uidvalidity) == 0);
+    assert(uidvalidity == 333 && output_count == 1 && output_messages[0].category == MAIL_CATEGORY_PURCHASES);
+    assert(storage_draft_save(db, account.email, "destino@example.net", "Rascunho",
+        "Texto", "<origem@example.net>", "/tmp/anexo.txt") == 0);
+    assert(storage_draft_load(db, account.email, draft_recipient, sizeof(draft_recipient),
+        draft_subject, sizeof(draft_subject), draft_body, sizeof(draft_body),
+        draft_reply_to, sizeof(draft_reply_to), draft_attachment, sizeof(draft_attachment)) == 0);
+    assert(strcmp(draft_recipient, "destino@example.net") == 0);
+    assert(strcmp(draft_subject, "Rascunho") == 0 && strcmp(draft_body, "Texto") == 0);
+    assert(strcmp(draft_reply_to, "<origem@example.net>") == 0);
+    assert(strcmp(draft_attachment, "/tmp/anexo.txt") == 0);
+    assert(storage_contact_save(db, account.email, "destino@example.net") == 0);
+    assert(storage_contact_save(db, account.email, "outro@example.net") == 0);
+    assert(storage_contacts_recent(db, account.email, contacts, 5, &contact_count) == 0);
+    assert(contact_count == 2);
+    assert((strcmp(contacts[0], "outro@example.net") == 0 || strcmp(contacts[1], "outro@example.net") == 0));
+    assert(storage_draft_delete(db, account.email) == 0);
+    assert(storage_account_count(db, &count) == 0 && count == 1);
+    assert(storage_account_add(db, &account) != 0);
+    sqlite3_close(db);
+    assert(storage_open(&db, path) == 0);
+    assert(storage_account_count(db, &count) == 0 && count == 1);
+    assert(storage_account_get(db, account.email, &loaded, email_buffer, sizeof(email_buffer),
+                               imap_buffer, sizeof(imap_buffer), smtp_buffer, sizeof(smtp_buffer),
+                               ca_buffer, sizeof(ca_buffer), (char[513]){0}, 513) == 0);
+    assert(strcmp(ca_buffer, path) == 0);
+    assert(storage_account_set_ca_file(db, account.email, "") == 0);
+    assert(storage_account_remove(db, "DEV@example.org") == 0);
+    assert(storage_account_remove(db, account.email) != 0);
+    assert(storage_account_count(db, &count) == 0 && count == 0);
+    sqlite3_close(db);
+    unlink(path);
+    {
+        char sidecar[sizeof(path) + 8];
+        (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
+        unlink(sidecar);
+        (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path);
+        unlink(sidecar);
+    }
+    puts("storage tests passed");
+    return 0;
+}
