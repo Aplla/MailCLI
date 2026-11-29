@@ -1,6 +1,6 @@
-# Análise comparativa e escopo MAILCLI
+# Análise comparativa e escopo MailCLI
 
-| Capacidade observada | Exemplos de mercado | Decisão para MAILCLI |
+| Capacidade observada | Exemplos de mercado | Decisão para MailCLI |
 |---|---|---|
 | Teclado, macros e comandos | NeoMutt, aerc, Alpine | TUI com atalhos consistentes, ajuda contextual e edição externa configurável. |
 | Operação assíncrona | aerc e clientes desktop | Toda rede fora do loop de desenho; cancelamento e estado de conexão visíveis. |

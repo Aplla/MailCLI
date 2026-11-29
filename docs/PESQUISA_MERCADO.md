@@ -1,10 +1,10 @@
-# Pesquisa de mercado — MAILCLI
+# Pesquisa de mercado — MailCLI
 
 **Pesquisa realizada em 18/11/2026.** Síntese baseada em manuais e documentação dos projetos e fornecedores; capacidades variam por versão, plataforma, edição e política do servidor. A pesquisa orienta decisões de produto e não reutiliza código proprietário.
 
 ## Clientes independentes e open source
 
-| Produto | Arquitetura e capacidades observadas | Pontos fortes | Limites relevantes ao MAILCLI |
+| Produto | Arquitetura e capacidades observadas | Pontos fortes | Limites relevantes ao MailCLI |
 |---|---|---|---|
 | Mutt / NeoMutt | Cliente terminal orientado a teclado; combina backend local e remoto, IMAP/POP, SMTP ou sendmail, MIME, macros e integrações externas. Credenciais podem vir de comandos externos. | Leve, configurável, eficiente, comportamento consolidado. | Configuração complexa; interface e contatos/PIM pouco integrados. [Guia NeoMutt](https://neomutt.org/guide/), [funcionalidades](https://docs.neomutt.org/reference/releases/features.html) |
 | aerc | TUI por abas e comandos, UI desacoplada de backends; IMAP/JMAP, Maildir, notmuch, mbox, SMTP/sendmail; operações de rede assíncronas; editor/pager externos e PGP via GnuPG. | Boa navegação por teclado, múltiplas fontes, baixa transferência e UI não bloqueante. | Curva de aprendizado; configuração e ferramentas auxiliares podem ser necessárias. [Site e recursos](https://aerc-mail.org/), [primeira conta](https://github.com/open-community-docs/aerc-docs/blob/main/src/content/docs/getting-started/first-account.md) |
@@ -29,4 +29,4 @@
 
 Os clientes TUI demonstram que teclado, comandos, editor externo e baixo uso de recursos funcionam bem para usuários avançados. Clientes desktop mostram o valor de separar contas/pastas, operações, protocolo e armazenamento; fazer sincronização em segundo plano; preservar cópias locais; indexar conteúdo; e integrar cofre do sistema operacional. Serviços comerciais acrescentam labels, regras e APIs proprietárias, mas essas funções não devem ser presumidas por IMAP.
 
-MAILCLI deve começar com IMAP e SMTP Submission interoperáveis, múltiplas contas, operações assíncronas, cache SQLite recuperável, consulta local, MIME por biblioteca, anexos com salvamento explícito e cofre de credenciais. Calendário, contatos completos, APIs proprietárias Exchange/Notes, criptografia ponta a ponta e suporte POP ficam posteriores ao núcleo confiável.
+MailCLI deve priorizar IMAP e SMTP Submission interoperáveis, múltiplas contas, operações assíncronas, cache SQLite recuperável, consulta local, MIME seguro, anexos com salvamento explícito e cofre de credenciais. Calendário, contatos completos, APIs proprietárias Exchange/Notes, criptografia ponta a ponta e suporte POP ficam posteriores ao núcleo confiável.

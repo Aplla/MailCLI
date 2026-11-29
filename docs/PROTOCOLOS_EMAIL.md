@@ -2,7 +2,7 @@
 
 ## Fluxo geral
 
-Um MUA como MAILCLI acessa mensagens por IMAP (ou, em cenário simplificado, POP3) e submete mensagens de saída a um MSA via SMTP Submission. A entrega entre MTAs usa SMTP em outro contexto. O formato da mensagem é definido por RFC 5322 e MIME. DNS publica informação de roteamento/política; SPF, DKIM e DMARC são mecanismos de autenticação aplicados principalmente pelos domínios e servidores.
+Um MUA como MailCLI acessa mensagens por IMAP (ou, em cenário simplificado, POP3) e submete mensagens de saída a um MSA via SMTP Submission. A entrega entre MTAs usa SMTP em outro contexto. O formato da mensagem é definido por RFC 5322 e MIME. DNS publica informação de roteamento/política; SPF, DKIM e DMARC são mecanismos de autenticação aplicados principalmente pelos domínios e servidores.
 
 ## Protocolos
 
@@ -16,7 +16,7 @@ Um MUA como MAILCLI acessa mensagens por IMAP (ou, em cenário simplificado, POP
 - **SASL — RFC 4422:** estrutura para mecanismos de autenticação negociados pelo protocolo. AUTH PLAIN só é aceitável dentro de canal TLS validado; mecanismos disponíveis dependem de servidor.
 - **OAuth 2.0 — RFC 6749:** autorização delegada por access/refresh tokens; o cliente precisa de registro, fluxo OAuth apropriado, escopos mínimos, renovação e armazenamento seguro. SASL XOAUTH2 é perfil usado pelo Gmail e documentado pelo Google; não é protocolo universal. Microsoft documenta OAuth para IMAP/POP/SMTP Exchange Online.
 - **OpenPGP/MIME — RFC 3156 / RFC 9580 e S/MIME — RFC 8551:** protegem conteúdo ponta a ponta, diferente de TLS de transporte. Exigem gestão de chaves/certificados, validação e UX segura; ficam fora do primeiro núcleo.
-- **Maildir e mbox:** formatos de armazenamento local, não protocolos. Maildir separa mensagens em arquivos; mbox concatena mensagens e exige regras de escaping/locking. MAILCLI começa com banco e cache próprio, sem tratar esses formatos como servidor.
+- **Maildir e mbox:** formatos de armazenamento local, não protocolos. Maildir separa mensagens em arquivos; mbox concatena mensagens e exige regras de escaping/locking. MailCLI usa SQLite para cache e estado, sem tratar esses formatos como servidor.
 
 ## DNS e autenticidade
 

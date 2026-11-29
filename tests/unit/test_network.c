@@ -1,6 +1,7 @@
 #include "network.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 void test_network_input_validation(void)
@@ -41,6 +42,21 @@ void test_network_fetch_cache_validation(void)
     assert(!network_imap_fetch_item_valid(1, 1, 0, 0, 0));
 }
 
+void test_network_remote_search_validation(void)
+{
+    Account account = {"user@example.org", "user", "imap.example.org", 993,
+        "smtp.example.org", 465, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, "", ""};
+    MailMessage result[1];
+    size_t count = 7;
+    char error[128] = {0};
+    assert(network_imap_search_mailbox(&account, account.email, "secret", 0,
+        "INBOX", "termo\r\nUID STORE 1 +FLAGS (\\Deleted)", result, 1,
+        &count, error, sizeof(error)) != 0);
+    assert(count == 0);
+    assert(strstr(error, "inválido") != NULL);
+}
+
 void test_network_message_categories(void)
 {
     const char gmail_social[] = "X-GM-LABELS (\\Inbox CATEGORY_SOCIAL)\r\n";
@@ -77,4 +93,55 @@ void test_network_html_to_text(void)
     char output[256];
     (void)network_html_to_text(html, sizeof(html) - 1, output, sizeof(output));
     assert(strcmp(output, "Ol\xc3\xa1 mundo & amigos\nPedido #42") == 0);
+}
+
+void test_network_mime_text_decode(void)
+{
+    const char message[] =
+        "From: aviso@example.org\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/alternative; boundary=\"partes\"\r\n\r\n"
+        "--partes\r\n"
+        "Content-Type: text/plain; charset=ISO-8859-1\r\n"
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        "Ol=E1, a=E7=E3o correta.\r\n"
+        "--partes\r\n"
+        "Content-Type: text/html; charset=UTF-8\r\n"
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        "<html><head><style>body { color: red; }</style></head>"
+        "<body><p>Ol=C3=A1</p></body></html>\r\n"
+        "--partes--\r\n";
+    char output[512];
+    (void)network_extract_text_body(message, sizeof(message) - 1,
+                                    output, sizeof(output));
+    assert(strcmp(output, "Ol\xc3\xa1, a\xc3\xa7\xc3\xa3o correta.\r\n") == 0);
+}
+
+void test_network_mime_large_body(void)
+{
+    const char headers[] = "Content-Type: text/plain; charset=UTF-8\r\n\r\n";
+    const size_t body_size = 100U * 1024U;
+    size_t raw_size = sizeof(headers) - 1 + body_size;
+    char *raw = malloc(raw_size + 1);
+    char *output = malloc(body_size + 1);
+    assert(raw != NULL && output != NULL);
+    memcpy(raw, headers, sizeof(headers) - 1);
+    memset(raw + sizeof(headers) - 1, 'x', body_size);
+    raw[raw_size] = '\0';
+    assert(network_extract_text_body(raw, raw_size, output, body_size + 1) == body_size);
+    assert(output[0] == 'x' && output[body_size - 1] == 'x');
+    free(output);
+    free(raw);
+}
+
+void test_network_mime_imap_wrapper(void)
+{
+    const char response[] =
+        "* 7 FETCH (UID 42 BODY[] {54}\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        "Texto da mensagem\r\n)\r\n";
+    char output[128];
+    (void)network_extract_text_body(response, sizeof(response) - 1,
+                                    output, sizeof(output));
+    assert(strcmp(output, "Texto da mensagem\r\n") == 0);
 }

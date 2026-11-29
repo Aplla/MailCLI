@@ -610,7 +610,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
     copy_header_value(headers, header_length, "Content-Transfer-Encoding", encoding, sizeof(encoding));
     copy_header_value(headers, header_length, "Content-Disposition", disposition, sizeof(disposition));
     if (strcasestr(disposition, "attachment") != NULL) return 0;
-    if (depth < 4 && strcasestr(content_type, "multipart/") != NULL) {
+    if (depth < 8 && strcasestr(content_type, "multipart/") != NULL) {
         char *boundary = strcasestr(content_type, "boundary=");
         if (boundary != NULL) {
             boundary += 9;
@@ -655,24 +655,92 @@ static int extract_mime_part(const char *headers, size_t header_length,
         return 0;
     }
     if (!html_part && (strncasecmp(content_type, "text/plain", 10) == 0 || content_type[0] == '\0')) {
-        char decoded[MAILCLI_MESSAGE_BODY_LIMIT * 2];
+        char *decoded = malloc(payload_length + 1);
+        if (decoded == NULL) return 0;
         size_t decoded_size = decode_transfer(encoding, payload, payload_length,
-            decoded, sizeof(decoded));
-        if (strcasestr(decoded, "<html") || strcasestr(decoded, "<body") ||
-            strcasestr(decoded, "<style") || strcasestr(decoded, "<table"))
-            (void)network_html_to_text(decoded, decoded_size, output, capacity);
+            decoded, payload_length + 1);
+        char charset[80] = {0};
+        const char *charset_start = strcasestr(content_type, "charset=");
+        if (charset_start != NULL) {
+            charset_start += 8;
+            size_t charset_length = 0;
+            if (*charset_start == '\"' || *charset_start == '\'') {
+                char quote = *charset_start++;
+                while (charset_start[charset_length] && charset_start[charset_length] != quote &&
+                       charset_length + 1 < sizeof(charset)) charset_length++;
+            } else {
+                while (charset_start[charset_length] && charset_start[charset_length] != ';' &&
+                       !isspace((unsigned char)charset_start[charset_length]) &&
+                       charset_length + 1 < sizeof(charset)) charset_length++;
+            }
+            if (charset_length > 0) {
+                memcpy(charset, charset_start, charset_length);
+                charset[charset_length] = '\0';
+            }
+        }
+        gchar *utf8 = NULL;
+        gsize utf8_length = 0;
+        GError *conversion_error = NULL;
+        if (charset[0] != '\0' && g_ascii_strcasecmp(charset, "utf-8") != 0 &&
+            g_ascii_strcasecmp(charset, "us-ascii") != 0)
+            utf8 = g_convert(decoded, (gssize)decoded_size, "UTF-8", charset,
+                             NULL, &utf8_length, &conversion_error);
+        if (conversion_error != NULL) g_error_free(conversion_error);
+        const char *text = utf8 != NULL ? utf8 : decoded;
+        size_t text_length = utf8 != NULL ? (size_t)utf8_length : decoded_size;
+        if (text_length == 0) {
+            if (utf8 != NULL) g_free(utf8);
+            free(decoded);
+            return 0;
+        }
+        if (strcasestr(text, "<html") || strcasestr(text, "<body") ||
+            strcasestr(text, "<style") || strcasestr(text, "<table"))
+            (void)network_html_to_text(text, text_length, output, capacity);
         else {
-            size_t copy_size = decoded_size < capacity - 1 ? decoded_size : capacity - 1;
-            memcpy(output, decoded, copy_size);
+            size_t copy_size = text_length < capacity - 1 ? text_length : capacity - 1;
+            memcpy(output, text, copy_size);
             output[copy_size] = '\0';
         }
+        if (utf8 != NULL) g_free(utf8);
+        free(decoded);
         return 1;
     }
     if (html_part && strncasecmp(content_type, "text/html", 9) == 0) {
-        char decoded[MAILCLI_MESSAGE_BODY_LIMIT * 2];
+        char *decoded = malloc(payload_length + 1);
+        if (decoded == NULL) return 0;
         size_t decoded_size = decode_transfer(encoding, payload, payload_length,
-                                              decoded, sizeof(decoded));
-        (void)network_html_to_text(decoded, decoded_size, output, capacity);
+                                              decoded, payload_length + 1);
+        char charset[80] = {0};
+        const char *charset_start = strcasestr(content_type, "charset=");
+        if (charset_start != NULL) {
+            charset_start += 8;
+            size_t charset_length = 0;
+            if (*charset_start == '\"' || *charset_start == '\'') {
+                char quote = *charset_start++;
+                while (charset_start[charset_length] && charset_start[charset_length] != quote &&
+                       charset_length + 1 < sizeof(charset)) charset_length++;
+            } else {
+                while (charset_start[charset_length] && charset_start[charset_length] != ';' &&
+                       !isspace((unsigned char)charset_start[charset_length]) &&
+                       charset_length + 1 < sizeof(charset)) charset_length++;
+            }
+            if (charset_length > 0) {
+                memcpy(charset, charset_start, charset_length);
+                charset[charset_length] = '\0';
+            }
+        }
+        gchar *utf8 = NULL;
+        gsize utf8_length = 0;
+        GError *conversion_error = NULL;
+        if (charset[0] != '\0' && g_ascii_strcasecmp(charset, "utf-8") != 0 &&
+            g_ascii_strcasecmp(charset, "us-ascii") != 0)
+            utf8 = g_convert(decoded, (gssize)decoded_size, "UTF-8", charset,
+                             NULL, &utf8_length, &conversion_error);
+        if (conversion_error != NULL) g_error_free(conversion_error);
+        (void)network_html_to_text(utf8 != NULL ? utf8 : decoded,
+            utf8 != NULL ? (size_t)utf8_length : decoded_size, output, capacity);
+        if (utf8 != NULL) g_free(utf8);
+        free(decoded);
         return 1;
     }
     return 0;
@@ -782,12 +850,44 @@ static void parse_message(unsigned long uid, const char *raw, MailMessage *messa
     copy_header_value(raw, header_length, "Message-ID", message->message_id, sizeof(message->message_id));
     const char *body = separator == NULL ? "" : separator + separator_size;
     size_t body_length = strlen(body);
-    if (body_length > 0 &&
-        !extract_mime_part(raw, header_length, body, body_length,
-            message->body, sizeof(message->body), 0, 0) &&
-        !extract_mime_part(raw, header_length, body, body_length,
-            message->body, sizeof(message->body), 0, 1))
+    if (body_length > 0 && network_extract_text_body(raw, strlen(raw),
+            message->body, sizeof(message->body)) == 0)
         (void)snprintf(message->body, sizeof(message->body), "(Mensagem sem parte de texto legível.)");
+}
+
+size_t network_extract_text_body(const char *raw, size_t raw_length,
+                                 char *output, size_t capacity)
+{
+    const char *separator;
+    size_t separator_size = 4;
+    size_t header_length;
+    const char *body;
+    size_t body_length;
+    if (output == NULL || capacity == 0) return 0;
+    output[0] = '\0';
+    if (raw == NULL) return 0;
+    separator = g_strstr_len(raw, (gssize)raw_length, "\r\n\r\n");
+    if (separator == NULL) {
+        separator = g_strstr_len(raw, (gssize)raw_length, "\n\n");
+        separator_size = 2;
+    }
+    if (separator == NULL) return 0;
+    header_length = (size_t)(separator - raw);
+    body = separator + separator_size;
+    body_length = raw_length - header_length - separator_size;
+    const char *first_line_end = memchr(raw, '\n', raw_length);
+    if (first_line_end != NULL && first_line_end - raw < 256 &&
+        strcasestr(raw, " FETCH ") != NULL &&
+        memchr(raw, '{', (size_t)(first_line_end - raw)) != NULL &&
+        body_length >= 3 && body[body_length - 3] == ')' &&
+        body[body_length - 2] == '\r' && body[body_length - 1] == '\n')
+        body_length -= 3;
+    if (body_length == 0) return 0;
+    if (!extract_mime_part(raw, header_length, body, body_length,
+            output, capacity, 0, 0) &&
+        !extract_mime_part(raw, header_length, body, body_length,
+            output, capacity, 0, 1)) return 0;
+    return strlen(output);
 }
 
 static int write_attachment_file(const char *directory, unsigned long uid, const char *name,
@@ -1296,6 +1396,209 @@ fail:
     free(response.data);
     curl_easy_cleanup(curl);
     return -1;
+}
+
+int network_imap_fetch_message_full(const Account *account, const char *username,
+                                   const char *secret, int oauth2, const char *mailbox,
+                                   unsigned long uid, MailMessage *message,
+                                   char **body, size_t *body_length,
+                                   char *error, size_t error_size)
+{
+    CURL *curl = NULL;
+    MailBuffer response = {0};
+    char url[512], command[128];
+    CURLcode result;
+    size_t output_capacity;
+    if (body != NULL) *body = NULL;
+    if (body_length != NULL) *body_length = 0;
+    if (error != NULL && error_size > 0) error[0] = '\0';
+    if (account == NULL || mailbox == NULL || message == NULL || body == NULL ||
+        body_length == NULL || uid == 0 || !ensure_curl_global()) return -1;
+    curl = curl_easy_init();
+    if (curl == NULL) return -1;
+    if (configure_mail_transfer(curl, account, username, secret, oauth2,
+            mailbox, url, sizeof(url), error, error_size) != 0) goto full_fail;
+    (void)snprintf(command, sizeof(command), account->provider == MAIL_PROVIDER_GMAIL
+        ? "UID FETCH %lu (FLAGS X-GM-LABELS BODY.PEEK[])"
+        : "UID FETCH %lu (FLAGS BODY.PEEK[])", uid);
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, command) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK) goto full_fail;
+    result = curl_easy_perform(curl);
+    if (result != CURLE_OK || response.failed || response.data == NULL) {
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "%s", response.failed
+                ? "A resposta da mensagem excedeu o limite permitido."
+                : curl_easy_strerror(result));
+        goto full_fail;
+    }
+    parse_message(uid, response.data, message, account->provider == MAIL_PROVIDER_GMAIL);
+    if (response.length > (SIZE_MAX - 1) / 4) goto full_fail;
+    output_capacity = response.length * 4 + 1;
+    *body = malloc(output_capacity);
+    if (*body == NULL) goto full_fail;
+    *body_length = network_extract_text_body(response.data, response.length,
+                                              *body, output_capacity);
+    if (*body_length == 0) {
+        static const char fallback[] = "(Mensagem sem parte de texto legível.)";
+        memcpy(*body, fallback, sizeof(fallback));
+        *body_length = sizeof(fallback) - 1;
+    }
+    free(response.data);
+    curl_easy_cleanup(curl);
+    return 0;
+full_fail:
+    free(*body);
+    *body = NULL;
+    *body_length = 0;
+    free(response.data);
+    curl_easy_cleanup(curl);
+    return -1;
+}
+
+int network_imap_search_mailbox(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, const char *query,
+                               MailMessage *messages, size_t capacity, size_t *message_count,
+                               char *error, size_t error_size)
+{
+    unsigned long uids[MAILCLI_INBOX_LIMIT];
+    size_t uid_count = 0;
+    CURL *search_curl = NULL;
+    CURLM *multi = NULL;
+    MailBuffer response = {0};
+    MailBuffer fetched[MAILCLI_INBOX_LIMIT] = {{0}};
+    CURL *handles[MAILCLI_INBOX_LIMIT] = {0};
+    CURLcode results[MAILCLI_INBOX_LIMIT] = {0};
+    char fetch_errors[MAILCLI_INBOX_LIMIT][CURL_ERROR_SIZE] = {{0}};
+    char url[512], command[512];
+    int result = -1;
+
+    if (message_count != NULL) *message_count = 0;
+    if (error != NULL && error_size > 0) error[0] = '\0';
+    if (account == NULL || mailbox == NULL || query == NULL || messages == NULL ||
+        message_count == NULL || capacity == 0 || query[0] == '\0' ||
+        strlen(query) > 128 || strpbrk(query, "\r\n") != NULL) {
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "Termo de busca remoto inválido.");
+        return -1;
+    }
+    if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
+    for (const unsigned char *p = (const unsigned char *)query; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) {
+            if (error != NULL && error_size > 0)
+                (void)snprintf(error, error_size, "O termo contém caracteres de controle.");
+            return -1;
+        }
+    }
+    if (!ensure_curl_global() || (search_curl = curl_easy_init()) == NULL) return -1;
+    if (configure_mail_transfer(search_curl, account, username, secret, oauth2,
+            mailbox, url, sizeof(url), error, error_size) != 0) goto search_cleanup;
+    size_t used = (size_t)snprintf(command, sizeof(command), "UID SEARCH CHARSET UTF-8 TEXT \"");
+    for (size_t i = 0; query[i] != '\0' && used + 3 < sizeof(command); ++i) {
+        if (query[i] == '\\' || query[i] == '\"') command[used++] = '\\';
+        command[used++] = query[i];
+    }
+    if (used + 2 >= sizeof(command)) {
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "Termo de busca muito longo para o servidor.");
+        goto search_cleanup;
+    }
+    command[used++] = '\"';
+    command[used] = '\0';
+    if (curl_easy_setopt(search_curl, CURLOPT_CUSTOMREQUEST, command) != CURLE_OK ||
+        curl_easy_setopt(search_curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
+        curl_easy_perform(search_curl) != CURLE_OK || response.failed || response.data == NULL) {
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "Não foi possível pesquisar no servidor IMAP.");
+        goto search_cleanup;
+    }
+    const char *search = strstr(response.data, "* SEARCH");
+    if (search != NULL) {
+        search += 8;
+        while (*search != '\0' && *search != '\n') {
+            while (*search == ' ' || *search == '\r' || *search == '\t') search++;
+            if (!isdigit((unsigned char)*search)) break;
+            char *end = NULL;
+            errno = 0;
+            unsigned long uid = strtoul(search, &end, 10);
+            if (end == search || uid == 0 || errno == ERANGE || uid > UINT32_MAX) break;
+            if (uid_count == capacity) {
+                memmove(uids, uids + 1, (uid_count - 1) * sizeof(*uids));
+                uid_count--;
+            }
+            uids[uid_count++] = uid;
+            search = end;
+        }
+    }
+    free(response.data);
+    response = (MailBuffer){0};
+    if (uid_count == 0) { result = 0; goto search_cleanup; }
+    multi = curl_multi_init();
+    if (multi == NULL) goto search_cleanup;
+    (void)curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, 8L);
+    (void)curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, 8L);
+    for (size_t index = 0; index < uid_count; ++index) {
+        size_t newest_index = uid_count - index - 1;
+        char fetch_url[512];
+        handles[index] = curl_easy_init();
+        if (handles[index] == NULL || configure_mail_transfer(handles[index], account,
+                username, secret, oauth2, mailbox, fetch_url, sizeof(fetch_url),
+                error, error_size) != 0) goto search_cleanup;
+        (void)curl_easy_setopt(handles[index], CURLOPT_CONNECTTIMEOUT, 7L);
+        (void)curl_easy_setopt(handles[index], CURLOPT_TIMEOUT, 18L);
+        (void)snprintf(command, sizeof(command), account->provider == MAIL_PROVIDER_GMAIL
+            ? "UID FETCH %lu (FLAGS X-GM-LABELS BODY.PEEK[HEADER])"
+            : "UID FETCH %lu (FLAGS BODY.PEEK[HEADER])", uids[newest_index]);
+        if (curl_easy_setopt(handles[index], CURLOPT_URL, fetch_url) != CURLE_OK ||
+            curl_easy_setopt(handles[index], CURLOPT_CUSTOMREQUEST, command) != CURLE_OK ||
+            curl_easy_setopt(handles[index], CURLOPT_ERRORBUFFER, fetch_errors[index]) != CURLE_OK ||
+            curl_easy_setopt(handles[index], CURLOPT_WRITEDATA, &fetched[index]) != CURLE_OK ||
+            curl_easy_setopt(handles[index], CURLOPT_PRIVATE, &fetched[index]) != CURLE_OK ||
+            curl_multi_add_handle(multi, handles[index]) != CURLM_OK) goto search_cleanup;
+    }
+    int running = 0;
+    CURLMcode multi_result;
+    do {
+        multi_result = curl_multi_perform(multi, &running);
+        if (multi_result != CURLM_OK) goto search_cleanup;
+        if (running > 0 && curl_multi_wait(multi, NULL, 0, 1000, NULL) != CURLM_OK)
+            goto search_cleanup;
+    } while (running > 0);
+    int remaining = 0;
+    CURLMsg *completed;
+    while ((completed = curl_multi_info_read(multi, &remaining)) != NULL) {
+        if (completed->msg != CURLMSG_DONE) continue;
+        MailBuffer *buffer = NULL;
+        if (curl_easy_getinfo(completed->easy_handle, CURLINFO_PRIVATE, &buffer) != CURLE_OK)
+            continue;
+        for (size_t index = 0; index < uid_count; ++index)
+            if (buffer == &fetched[index]) { results[index] = completed->data.result; break; }
+    }
+    for (size_t index = 0; index < uid_count; ++index) {
+        size_t newest_index = uid_count - index - 1;
+        if (results[index] != CURLE_OK || fetched[index].failed || fetched[index].data == NULL)
+            continue;
+        parse_message(uids[newest_index], fetched[index].data, &messages[*message_count],
+                      account->provider == MAIL_PROVIDER_GMAIL);
+        (*message_count)++;
+    }
+    if (*message_count == 0) {
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "O servidor encontrou mensagens, mas recusou o download dos cabeçalhos.");
+        goto search_cleanup;
+    }
+    result = 0;
+search_cleanup:
+    free(response.data);
+    for (size_t index = 0; index < MAILCLI_INBOX_LIMIT; ++index) {
+        free(fetched[index].data);
+        if (handles[index] != NULL) {
+            if (multi != NULL) (void)curl_multi_remove_handle(multi, handles[index]);
+            curl_easy_cleanup(handles[index]);
+        }
+    }
+    if (multi != NULL) curl_multi_cleanup(multi);
+    if (search_curl != NULL) curl_easy_cleanup(search_curl);
+    return result;
 }
 
 int network_imap_fetch_recent(const Account *account, const char *username, const char *secret,

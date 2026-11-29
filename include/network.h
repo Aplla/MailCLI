@@ -24,6 +24,8 @@ MailCategory network_classify_message_category(const char *headers, size_t heade
                                                 const char *from, const char *subject,
                                                 int gmail_extensions);
 size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity);
+size_t network_extract_text_body(const char *raw, size_t raw_length,
+                                 char *output, size_t capacity);
 
 int network_imap_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
 int network_smtp_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
@@ -45,6 +47,15 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
 int network_imap_fetch_message(const Account *account, const char *username, const char *secret,
                                int oauth2, const char *mailbox, unsigned long uid,
                                MailMessage *message, char *error, size_t error_size);
+int network_imap_fetch_message_full(const Account *account, const char *username,
+                                   const char *secret, int oauth2, const char *mailbox,
+                                   unsigned long uid, MailMessage *message,
+                                   char **body, size_t *body_length,
+                                   char *error, size_t error_size);
+int network_imap_search_mailbox(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, const char *query,
+                               MailMessage *messages, size_t capacity, size_t *message_count,
+                               char *error, size_t error_size);
 int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
                                 int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
                                 char *error, size_t error_size);

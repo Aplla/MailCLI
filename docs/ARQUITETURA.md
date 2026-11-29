@@ -1,4 +1,4 @@
-# Arquitetura MAILCLI
+# Arquitetura MailCLI
 
 ## Estado atual
 

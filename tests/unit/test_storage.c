@@ -10,8 +10,12 @@
 void test_provider_detection(void);
 void test_network_input_validation(void);
 void test_network_fetch_cache_validation(void);
+void test_network_remote_search_validation(void);
 void test_network_message_categories(void);
 void test_network_html_to_text(void);
+void test_network_mime_text_decode(void);
+void test_network_mime_large_body(void);
+void test_network_mime_imap_wrapper(void);
 
 static void test_v2_schema_migration(void)
 {
@@ -81,8 +85,12 @@ int main(void)
     test_provider_detection();
     test_network_input_validation();
     test_network_fetch_cache_validation();
+    test_network_remote_search_validation();
     test_network_message_categories();
     test_network_html_to_text();
+    test_network_mime_text_decode();
+    test_network_mime_large_body();
+    test_network_mime_imap_wrapper();
     test_v2_schema_migration();
     test_v3_oauth_migration();
     assert(fd >= 0);

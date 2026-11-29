@@ -13,11 +13,11 @@
 #include "storage.h"
 #include "ui.h"
 
-#define MAILCLI_VERSION "0.1.0"
+#define MAILCLI_VERSION "1.0.0"
 
 static void print_help(const char *program)
 {
-    printf("mailcli %s — seu e-mail no terminal\n\n", MAILCLI_VERSION);
+    printf("MailCLI %s — seu e-mail no terminal\n\n", MAILCLI_VERSION);
     puts("COMO COMEÇAR");
     printf("  %-40s %s\n", program, "Abre esta ajuda.");
     printf("  %-40s %s\n", "mailcli --tui", "Abre a interface interativa.");
@@ -351,7 +351,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-        puts("mailcli " MAILCLI_VERSION);
+        puts("MailCLI " MAILCLI_VERSION);
         return 0;
     }
     fprintf(stderr, "Opção inválida. Use '%s --help'.\n", argv[0]);

@@ -1,6 +1,6 @@
-# mailcli
+# MailCLI
 
-Cliente de e-mail CLI/TUI para terminal Linux, desenvolvido em C17. O executável e comando do projeto são `mailcli`. Inclui TUI inicial, cadastro de contas, preenchimento automático de servidores conhecidos e teste de autenticação IMAP/SMTP.
+Cliente de e-mail para terminal Linux, desenvolvido em C17. O nome do projeto é **MailCLI**; seu comando executável é `mailcli`.
 
 ## Tecnologias
 
@@ -23,7 +23,7 @@ make test
 
 ## Estado do desenvolvimento
 
-Pesquisa técnica, TUI, cadastro automático de provedores, banco SQLite e autenticação IMAP/SMTP estão implementados. A autorização integrada cobre Gmail, Microsoft pessoal e Yandex. A TUI mantém até 300 mensagens recentes por pasta, mostra até 50 por categoria, tem seis categorias e uma barra lateral com navegação por pastas e filtros. A interface aceita cliques e roda do mouse, atualiza UIDs novos em segundo plano, oferece busca local, ações de mensagens, resposta/encaminhamento, rascunhos automáticos, contatos recentes e envio/recebimento de anexos de até 10 MiB por arquivo. A sincronização periódica avisa quando chegam mensagens. Caixa unificada não faz parte do escopo. A ponte Proton foi excluída. Consulte [provedores e limitações de autorização](docs/PROVEDORES.md) e [atalhos e utilização](docs/UTILIZACAO.md).
+O cliente sincroniza, lista, abre, pesquisa e organiza mensagens por IMAP; envia, responde e encaminha por SMTP; mantém cache local SQLite; gerencia rascunhos e contatos recentes; e transfere anexos de até 10 MiB por arquivo. A TUI suporta teclado e mouse, múltiplas contas e sincronização em segundo plano. OAuth integrado cobre Gmail, Microsoft pessoal e Yandex. Caixa unificada não faz parte do escopo. O Proton Bridge foi excluído. Consulte [provedores e limitações de autorização](docs/PROVEDORES.md) e [atalhos e utilização](docs/UTILIZACAO.md).
 
 ## Contribuição
 
