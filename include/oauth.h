@@ -16,6 +16,8 @@ int oauth_login_mode_store(const char *email, const char *mode);
 int oauth_has_refresh_token(const char *email);
 int oauth_has_client_secret(const char *email);
 int oauth_client_secret_configured(const char *email);
+int oauth_credential_export(const char *email, const char *kind, char *value, size_t capacity);
+int oauth_credential_import(const char *email, const char *kind, const char *value);
 const char *oauth_last_secret_store_error(void);
 void oauth_clear_session_cache(void);
 #endif

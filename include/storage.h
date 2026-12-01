@@ -81,6 +81,15 @@ int storage_draft_delete(sqlite3 *db, const char *email);
 int storage_contact_save(sqlite3 *db, const char *account_email, const char *contact_email);
 int storage_contacts_recent(sqlite3 *db, const char *account_email,
                             char contacts[][256], size_t capacity, size_t *count);
+int storage_feature_save(sqlite3 *db, const char *email, const char *kind, const char *name,
+                         const char *value1, const char *value2,
+                         const char *value3, const char *value4);
+int storage_feature_load(sqlite3 *db, const char *email, const char *kind, const char *name,
+                         char *value1, size_t value1_size, char *value2, size_t value2_size,
+                         char *value3, size_t value3_size, char *value4, size_t value4_size);
+int storage_feature_list(sqlite3 *db, const char *email, const char *kind,
+                         char names[][256], size_t capacity, size_t *count);
+int storage_feature_delete(sqlite3 *db, const char *email, const char *kind, const char *name);
 const char *storage_default_path(void);
 
 #endif

@@ -63,6 +63,10 @@ int network_imap_download_attachments(const Account *account, const char *userna
                                 int oauth2, const char *mailbox, unsigned long uid,
                                 const char *directory, char filenames[][256], size_t capacity,
                                 size_t *count, char *error, size_t error_size);
+int network_imap_export_message_eml(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char *filename, size_t filename_size,
+                                char *error, size_t error_size);
 int network_smtp_send(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, char *error, size_t error_size);

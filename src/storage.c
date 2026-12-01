@@ -23,6 +23,16 @@ static const char schema[] =
     "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
     ");";
 
+static const char feature_schema[] =
+    "CREATE TABLE IF NOT EXISTS feature_records ("
+    "account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
+    "kind TEXT NOT NULL, name TEXT NOT NULL,"
+    "value1 TEXT NOT NULL DEFAULT '', value2 TEXT NOT NULL DEFAULT '',"
+    "value3 TEXT NOT NULL DEFAULT '', value4 TEXT NOT NULL DEFAULT '',"
+    "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+    "PRIMARY KEY(account_id,kind,name));"
+    "CREATE INDEX IF NOT EXISTS feature_records_lookup ON feature_records(account_id,kind,updated_at);";
+
 static int exec_sql(sqlite3 *db, const char *sql)
 {
     char *message = NULL;
@@ -33,6 +43,8 @@ static int exec_sql(sqlite3 *db, const char *sql)
     }
     return result == SQLITE_OK ? 0 : -1;
 }
+
+static int copy_column(sqlite3_stmt *statement, int column, char *output, size_t capacity);
 
 static int resolve_ca_file(const char *input, char *output, size_t capacity)
 {
@@ -78,7 +90,7 @@ int storage_open(sqlite3 **db, const char *path)
         schema_version = sqlite3_column_int(version_statement, 0);
     else result = SQLITE_ERROR;
     sqlite3_finalize(version_statement);
-    if (result != SQLITE_OK || schema_version > 11) {
+    if (result != SQLITE_OK || schema_version > 12) {
         fprintf(stderr, "Versão do banco mailcli não suportada.\n");
         sqlite3_close(*db);
         *db = NULL;
@@ -89,7 +101,7 @@ int storage_open(sqlite3 **db, const char *path)
         *db = NULL;
         return -1;
     }
-    if (schema_version == 11) return 0;
+    if (schema_version == 12) return 0;
     if (
         exec_sql(*db, "BEGIN IMMEDIATE;") != 0 || exec_sql(*db, schema) != 0 ||
         (schema_version == 1 && exec_sql(*db,
@@ -125,13 +137,100 @@ int storage_open(sqlite3 **db, const char *path)
             "ALTER TABLE local_drafts ADD COLUMN attachment_path TEXT NOT NULL DEFAULT '';") != 0) ||
         (schema_version < 11 && exec_sql(*db,
             "ALTER TABLE cached_messages ADD COLUMN category INTEGER NOT NULL DEFAULT -1;") != 0) ||
-        exec_sql(*db, "PRAGMA user_version=11;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
+        (schema_version < 12 && exec_sql(*db, feature_schema) != 0) ||
+        exec_sql(*db, "PRAGMA user_version=12;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
         (void)sqlite3_exec(*db, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(*db);
         *db = NULL;
         return -1;
     }
     return 0;
+}
+
+int storage_feature_save(sqlite3 *db, const char *email, const char *kind, const char *name,
+                         const char *value1, const char *value2,
+                         const char *value3, const char *value4)
+{
+    sqlite3_stmt *statement = NULL;
+    const char *sql =
+        "INSERT INTO feature_records(account_id,kind,name,value1,value2,value3,value4,updated_at) "
+        "SELECT id,?,?,?,?,?,?,CURRENT_TIMESTAMP FROM accounts WHERE email=? COLLATE NOCASE "
+        "ON CONFLICT(account_id,kind,name) DO UPDATE SET value1=excluded.value1,value2=excluded.value2,"
+        "value3=excluded.value3,value4=excluded.value4,updated_at=CURRENT_TIMESTAMP";
+    if (db == NULL || email == NULL || kind == NULL || name == NULL ||
+        strlen(kind) > 32 || strlen(name) > 255) return -1;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
+    const char *values[] = {kind, name, value1 ? value1 : "", value2 ? value2 : "",
+                            value3 ? value3 : "", value4 ? value4 : "", email};
+    for (int i = 0; result == SQLITE_OK && i < 7; ++i)
+        result = sqlite3_bind_text(statement, i + 1, values[i], -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_step(statement);
+    if (result == SQLITE_DONE && sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
+    sqlite3_finalize(statement);
+    return result == SQLITE_DONE ? 0 : -1;
+}
+
+int storage_feature_load(sqlite3 *db, const char *email, const char *kind, const char *name,
+                         char *value1, size_t value1_size, char *value2, size_t value2_size,
+                         char *value3, size_t value3_size, char *value4, size_t value4_size)
+{
+    sqlite3_stmt *statement = NULL;
+    const char *sql = "SELECT value1,value2,value3,value4 FROM feature_records "
+        "WHERE account_id=(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) AND kind=? AND name=?";
+    if (db == NULL || email == NULL || kind == NULL || name == NULL ||
+        value1 == NULL || value1_size == 0 || value2 == NULL || value2_size == 0 ||
+        value3 == NULL || value3_size == 0 || value4 == NULL || value4_size == 0) return -1;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, kind, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 3, name, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_step(statement);
+    if (result == SQLITE_ROW) {
+        result = copy_column(statement, 0, value1, value1_size) == 0 &&
+            copy_column(statement, 1, value2, value2_size) == 0 &&
+            copy_column(statement, 2, value3, value3_size) == 0 &&
+            copy_column(statement, 3, value4, value4_size) == 0 ? SQLITE_OK : SQLITE_TOOBIG;
+    }
+    sqlite3_finalize(statement);
+    return result == SQLITE_OK ? 0 : result == SQLITE_DONE ? 1 : -1;
+}
+
+int storage_feature_list(sqlite3 *db, const char *email, const char *kind,
+                         char names[][256], size_t capacity, size_t *count)
+{
+    sqlite3_stmt *statement = NULL;
+    if (db == NULL || email == NULL || kind == NULL || names == NULL || capacity == 0 || count == NULL) return -1;
+    *count = 0;
+    int result = sqlite3_prepare_v2(db,
+        "SELECT name FROM feature_records WHERE account_id=(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) "
+        "AND kind=? ORDER BY name LIMIT ?", -1, &statement, NULL);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, kind, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 3, (sqlite3_int64)capacity);
+    while (result == SQLITE_OK && (result = sqlite3_step(statement)) == SQLITE_ROW) {
+        if (copy_column(statement, 0, names[*count], sizeof(names[*count])) != 0) { result = SQLITE_TOOBIG; break; }
+        (*count)++;
+        result = SQLITE_OK;
+    }
+    if (result == SQLITE_OK) result = SQLITE_DONE;
+    sqlite3_finalize(statement);
+    return result == SQLITE_DONE ? 0 : -1;
+}
+
+int storage_feature_delete(sqlite3 *db, const char *email, const char *kind, const char *name)
+{
+    sqlite3_stmt *statement = NULL;
+    if (db == NULL || email == NULL || kind == NULL || name == NULL) return -1;
+    int result = sqlite3_prepare_v2(db,
+        "DELETE FROM feature_records WHERE account_id=(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) AND kind=? AND name=?",
+        -1, &statement, NULL);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, kind, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 3, name, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_step(statement);
+    if (result == SQLITE_DONE && sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
+    sqlite3_finalize(statement);
+    return result == SQLITE_DONE ? 0 : -1;
 }
 
 int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,

@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "cli.h"
 #include "storage.h"
 #include "network.h"
 #include "oauth.h"
@@ -10,6 +11,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <ncurses.h>
+#include <json-c/json.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -27,6 +29,7 @@
 static MailMessage inbox_messages[MAILCLI_INBOX_LIMIT];
 static size_t inbox_message_count;
 static size_t inbox_visible_messages[MAILCLI_INBOX_LIMIT];
+static size_t inbox_thread_counts[MAILCLI_INBOX_LIMIT];
 static size_t inbox_visible_count;
 static size_t inbox_category_counts[6];
 static unsigned long inbox_uidvalidity;
@@ -39,20 +42,62 @@ static int inbox_unread_only;
 static int inbox_starred_only;
 static int inbox_all_categories;
 static int inbox_remote_search;
+static char inbox_filter_from[256];
+static char inbox_filter_subject[256];
+static char inbox_filter_after[16];
+static char inbox_filter_before[16];
+static char inbox_saved_filter[256];
 static MailCategory inbox_category = MAIL_CATEGORY_PRIMARY;
 static char prompt_contact_choices[5][256];
 static size_t prompt_contact_count;
 static size_t prompt_contact_next;
 static int inbox_loaded;
 static int inbox_is_cache;
+static int inbox_syncing;
 static char inbox_notice[128];
 static time_t inbox_notice_until;
+static char inbox_sync_error[128];
 static char registered_accounts[MAILCLI_ACCOUNT_LIMIT][256];
 static size_t registered_account_count;
 static size_t account_selected;
 static size_t account_scroll;
 static int registered_account_state[MAILCLI_ACCOUNT_LIMIT];
 static int sidebar_selected = 0;
+static sqlite3 *active_db;
+static int inbox_threaded;
+static char tui_keys[16] = {'q','a','s','l','c','i','p','f','u','v','d','e','/','z','t','m'};
+static const char *const tui_key_actions[16] = {
+    "quit", "add-account", "switch-account", "refresh", "compose", "inbox",
+    "purchases", "folders", "unread", "starred", "delete", "archive", "search", "snooze", "threads", "tools"
+};
+
+static void load_tui_keybindings(void)
+{
+    char path[4096];
+    if (i18n_user_config_path("keys", path, sizeof(path), 0) != 0) return;
+    FILE *file = fopen(path, "r");
+    if (file == NULL) return;
+    char line[128];
+    while (fgets(line, sizeof(line), file) != NULL) {
+        char *equals = strchr(line, '=');
+        if (equals == NULL) continue;
+        *equals++ = '\0';
+        char *end = strpbrk(equals, "\r\n");
+        if (end != NULL) *end = '\0';
+        if (equals[0] == '\0' || equals[1] != '\0') continue;
+        for (size_t i = 0; i < sizeof(tui_key_actions) / sizeof(tui_key_actions[0]); ++i)
+            if (strcmp(line, tui_key_actions[i]) == 0) tui_keys[i] = equals[0];
+    }
+    fclose(file);
+}
+
+static int tui_key_pressed(int key, size_t action)
+{
+    if (action >= sizeof(tui_keys)) return 0;
+    int binding = (unsigned char)tui_keys[action];
+    return key == binding || (isalpha(binding) && key == toupper(binding)) ||
+        (isalpha(binding) && key == tolower(binding));
+}
 
 enum {
     NAV_INBOX, NAV_STARRED, NAV_SNOOZED, NAV_SENT, NAV_DRAFTS, NAV_PURCHASES,
@@ -298,21 +343,93 @@ static int message_matches_search(const MailMessage *message, const char *query)
     return 0;
 }
 
+static int ui_message_snoozed(const MailMessage *message)
+{
+    if (active_db == NULL || inbox_account[0] == '\0') return 0;
+    char name[320], wake_at[32], mailbox[256], uid[32], empty[8];
+    (void)snprintf(name, sizeof(name), "%s:%lu", inbox_mailbox, message->uid);
+    if (storage_feature_load(active_db, inbox_account, "snooze", name,
+            wake_at, sizeof(wake_at), mailbox, sizeof(mailbox), uid, sizeof(uid),
+            empty, sizeof(empty)) != 0) return 0;
+    char *end = NULL;
+    long long wake = strtoll(wake_at, &end, 10);
+    if (end == wake_at || *end != '\0') return 0;
+    if ((time_t)wake <= time(NULL)) {
+        (void)storage_feature_delete(active_db, inbox_account, "snooze", name);
+        return 0;
+    }
+    return 1;
+}
+
+static void normalize_ui_subject(const char *subject, char output[256])
+{
+    const char *start = subject;
+    for (;;) {
+        while (*start == ' ' || *start == '\t') start++;
+        if (strncasecmp(start, "re:", 3) == 0) start += 3;
+        else if (strncasecmp(start, "fwd:", 4) == 0) start += 4;
+        else if (strncasecmp(start, "fw:", 3) == 0) start += 3;
+        else break;
+    }
+    while (*start == ' ' || *start == '\t') start++;
+    (void)snprintf(output, 256, "%s", start);
+}
+
+static int ui_message_matches_advanced(const MailMessage *message)
+{
+    if (inbox_filter_from[0] && strcasestr(message->from, inbox_filter_from) == NULL) return 0;
+    if (inbox_filter_subject[0] && strcasestr(message->subject, inbox_filter_subject) == NULL) return 0;
+    if (!inbox_filter_after[0] && !inbox_filter_before[0]) return 1;
+    struct tm parsed = {0};
+    const char *old_locale = setlocale(LC_TIME, NULL);
+    char saved_locale[128] = {0}, date_key[11];
+    if (old_locale) (void)snprintf(saved_locale, sizeof(saved_locale), "%s", old_locale);
+    (void)setlocale(LC_TIME, "C");
+    char *end = strptime(message->date, "%a, %d %b %Y %H:%M:%S", &parsed);
+    if (!end) end = strptime(message->date, "%a, %d %b %Y %H:%M", &parsed);
+    if (saved_locale[0]) (void)setlocale(LC_TIME, saved_locale);
+    if (!end || strftime(date_key, sizeof(date_key), "%Y-%m-%d", &parsed) != 10) return 0;
+    if (inbox_filter_after[0] && strcmp(date_key, inbox_filter_after) < 0) return 0;
+    if (inbox_filter_before[0] && strcmp(date_key, inbox_filter_before) > 0) return 0;
+    return 1;
+}
+
 static void rebuild_inbox_view(void)
 {
     inbox_visible_count = 0;
     memset(inbox_category_counts, 0, sizeof(inbox_category_counts));
+    memset(inbox_thread_counts, 0, sizeof(inbox_thread_counts));
     for (size_t i = 0; i < inbox_message_count; ++i) {
         MailCategory category = inbox_messages[i].category;
         if (category < MAIL_CATEGORY_PRIMARY || category > MAIL_CATEGORY_PURCHASES)
             category = MAIL_CATEGORY_PRIMARY;
-        if (inbox_category_counts[category] >= 50) continue;
-        inbox_category_counts[category]++;
+        if (inbox_category_counts[category] < 50) inbox_category_counts[category]++;
+        if (ui_message_snoozed(&inbox_messages[i])) continue;
         if ((!inbox_unread_only || !inbox_messages[i].is_read) &&
             (!inbox_starred_only || inbox_messages[i].is_starred) &&
             (inbox_all_categories || category == inbox_category) &&
-            (inbox_remote_search || message_matches_search(&inbox_messages[i], inbox_search)))
-            inbox_visible_messages[inbox_visible_count++] = i;
+            (inbox_remote_search || message_matches_search(&inbox_messages[i], inbox_search)) &&
+            ui_message_matches_advanced(&inbox_messages[i])) {
+            char normalized[256];
+            normalize_ui_subject(inbox_messages[i].subject, normalized);
+            size_t group = 0;
+            if (inbox_threaded) {
+                for (; group < inbox_visible_count; ++group) {
+                    char existing[256];
+                    normalize_ui_subject(inbox_messages[inbox_visible_messages[group]].subject, existing);
+                    if (strcasecmp(existing, normalized) == 0) break;
+                }
+            }
+            if (inbox_threaded && group < inbox_visible_count) {
+                inbox_thread_counts[group]++;
+                if (inbox_messages[i].uid > inbox_messages[inbox_visible_messages[group]].uid)
+                    inbox_visible_messages[group] = i;
+            } else {
+                inbox_visible_messages[inbox_visible_count] = i;
+                inbox_thread_counts[inbox_visible_count] = 1;
+                inbox_visible_count++;
+            }
+        }
     }
     if (inbox_selected >= inbox_visible_count)
         inbox_selected = inbox_visible_count ? inbox_visible_count - 1 : 0;
@@ -419,7 +536,7 @@ static void draw_screen(int rows, int cols, int account_count)
                 if (detail_row + 2 < rows - 2)
                     mvprintw(detail_row + 2, 2, _("Contas: %d"), account_count);
                 if (detail_row + 3 < rows - 2)
-                    mvaddstr(detail_row + 3, 2, _("A: adicionar"));
+                    mvprintw(detail_row + 3, 2, _("%c: adicionar"), tui_keys[1]);
             }
             attrset(COLOR_PAIR(UI_PAIR_BASE));
         }
@@ -431,7 +548,11 @@ static void draw_screen(int rows, int cols, int account_count)
         if (inbox_loaded && inbox_account[0])
             draw_clipped(2, content_x + 20, inbox_account, content_width - 20);
         attrset(COLOR_PAIR(UI_PAIR_MUTED));
-        if (inbox_loaded) {
+        if (inbox_syncing && inbox_message_count == 0)
+            mvaddstr(3, content_x, _("Sincronizando mensagens…"));
+        else if (inbox_sync_error[0] && inbox_message_count == 0)
+            mvprintw(3, content_x, _("Falha ao carregar. %c tenta novamente."), tui_keys[3]);
+        else if (inbox_loaded) {
             if (inbox_message_count > 0)
                 mvprintw(3, content_x, _("%s · %zu de %zu mensagens · %zu de %zu"),
                     inbox_is_cache ? _("Cópia local") : _("Atualizada agora"),
@@ -440,35 +561,36 @@ static void draw_screen(int rows, int cols, int account_count)
             else
                 mvaddstr(3, content_x, inbox_is_cache ? _("Cópia local") : _("Atualizada agora"));
         }
-        else mvaddstr(3, content_x, _("Use L para entrar e atualizar."));
+        else mvprintw(3, content_x, _("Use %c para entrar e atualizar."), tui_keys[3]);
         if (inbox_search[0] != '\0') {
             attrset(COLOR_PAIR(UI_PAIR_WARNING) | A_BOLD);
             mvaddstr(3, content_x + 48, inbox_remote_search ? _("Busca no servidor:") : _("Filtro local:"));
             attrset(COLOR_PAIR(UI_PAIR_WARNING));
             draw_clipped(3, content_x + 68, inbox_search, content_width - 68);
         }
-        int tab_column = content_x;
-        for (int category = MAIL_CATEGORY_PRIMARY; category <= MAIL_CATEGORY_PURCHASES; ++category) {
-            char tab[96];
-            (void)snprintf(tab, sizeof(tab), category == (int)inbox_category
-                ? "[%d %s %zu] " : " %d %s %zu  ", category + 1,
-                _(category_names[category]), inbox_category_counts[category]);
-            int tab_width = utf8_columns(tab);
-            if (tab_column + tab_width > cols - 2) break;
-            attrset(category == (int)inbox_category
-                ? COLOR_PAIR(UI_PAIR_SELECTED) | A_BOLD
-                : COLOR_PAIR(UI_PAIR_MUTED));
-            attrset(category == (int)inbox_category
-                ? COLOR_PAIR(UI_PAIR_SELECTED) | A_BOLD
-                : COLOR_PAIR(UI_PAIR_MUTED));
-            mvhline(4, tab_column, ' ', tab_width);
-            draw_clipped(4, tab_column, tab, tab_width);
-            tab_column += tab_width + 1;
+        if (strcasecmp(inbox_mailbox, "INBOX") == 0) {
+            int tab_column = content_x;
+            for (int category = MAIL_CATEGORY_PRIMARY; category <= MAIL_CATEGORY_PURCHASES; ++category) {
+                char tab[96];
+                (void)snprintf(tab, sizeof(tab), category == (int)inbox_category
+                    ? "[%d %s %zu] " : " %d %s %zu  ", category + 1,
+                    _(category_names[category]), inbox_category_counts[category]);
+                int tab_width = utf8_columns(tab);
+                if (tab_column + tab_width > cols - 2) break;
+                attrset(category == (int)inbox_category
+                    ? COLOR_PAIR(UI_PAIR_SELECTED) | A_BOLD
+                    : COLOR_PAIR(UI_PAIR_MUTED));
+                mvhline(4, tab_column, ' ', tab_width);
+                draw_clipped(4, tab_column, tab, tab_width);
+                tab_column += tab_width + 1;
+            }
         }
         attrset(COLOR_PAIR(UI_PAIR_BASE));
         if (inbox_visible_count == 0) {
             attrset(COLOR_PAIR(UI_PAIR_MUTED));
-            mvaddstr(6, content_x, inbox_loaded
+            if (inbox_sync_error[0] && inbox_message_count == 0) {
+                mvprintw(6, content_x, _("Falha ao sincronizar: %.80s"), inbox_sync_error);
+            } else mvaddstr(6, content_x, inbox_loaded
                 ? (inbox_search[0] || inbox_unread_only || inbox_starred_only
                     ? _("Nenhuma mensagem corresponde aos filtros.")
                     : (inbox_message_count ? _("Nenhuma mensagem nesta categoria.") : _("Nenhuma mensagem nesta caixa.")))
@@ -516,9 +638,15 @@ static void draw_screen(int rows, int cols, int account_count)
                 mvaddstr(row, content_x + 2 + sender_width, " │ ");
                 attrset((i == inbox_selected ? COLOR_PAIR(UI_PAIR_SELECTED) : COLOR_PAIR(UI_PAIR_BASE)) |
                     (!message->is_read ? A_BOLD : A_NORMAL));
+                char subject_line[384];
+                const char *subject = message->subject[0] ? message->subject : _("(sem assunto)");
+                if (inbox_threaded && inbox_thread_counts[offset] > 1) {
+                    (void)snprintf(subject_line, sizeof(subject_line), _("%s · %zu mensagens"),
+                        subject, inbox_thread_counts[offset]);
+                    subject = subject_line;
+                }
                 draw_clipped(row, subject_x,
-                    message->subject[0] ? message->subject : _("(sem assunto)"),
-                    subject_width);
+                    subject, subject_width);
             }
         }
         attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
@@ -531,18 +659,21 @@ static void draw_screen(int rows, int cols, int account_count)
             draw_clipped(rows - 1, 1, inbox_notice, cols - 2);
         }
         else if (cols >= 88) {
-            char footer[256];
+            char footer[384];
             (void)snprintf(footer, sizeof(footer),
-                _("Clique abre · ↑/↓ mover · 1-6 categorias · / local · G servidor · U%s não lidas · V%s sinais · R lida · * marca · D exclui · E arquiva · F pastas · L atualiza · C escreve · S troca · Q sai"),
-                inbox_unread_only ? "*" : "", inbox_starred_only ? "*" : "");
+                _("Clique abre · ↑/↓ mover · 1-6 categorias · %c busca · G servidor · %c não lidas · %c sinalizadas · %c exclui · %c arquiva · %c adia · %c conversas · %c recursos · %c atualiza · %c escreve · %c troca · %c sai"),
+                tui_keys[12], tui_keys[8], tui_keys[9], tui_keys[10], tui_keys[11],
+                tui_keys[13], tui_keys[14], tui_keys[15], tui_keys[3], tui_keys[4], tui_keys[2], tui_keys[0]);
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
             draw_clipped(rows - 1, 1, footer, cols - 2);
         } else if (cols >= 60) {
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
-            mvaddstr(rows - 1, 1, _("1-6 categorias / local G remoto U/V filtros R lida * marca D exclui E arquiva F pastas L atualiza Q sai"));
+            mvprintw(rows - 1, 1, _("1-6 categorias · %c inbox · %c busca · %c não lidas · %c sinais · %c recursos · %c atualiza · %c sai"),
+                tui_keys[5], tui_keys[12], tui_keys[8], tui_keys[9], tui_keys[15], tui_keys[3], tui_keys[0]);
         } else {
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
-            mvaddstr(rows - 1, 1, _("1-6 categorias / busca U/V filtros L atualiza C escreve Q sai"));
+            mvprintw(rows - 1, 1, _("/ busca · %c recursos · %c atualiza · %c escreve · %c sai"),
+                tui_keys[15], tui_keys[3], tui_keys[4], tui_keys[0]);
         }
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     }
@@ -553,6 +684,10 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
                             const char *secret, int oauth2, const char *initial_recipient,
                             const char *initial_subject, const char *initial_body,
                             const char *in_reply_to);
+static int ui_prompt(const char *label, char *value, size_t capacity);
+static void open_tools_menu(sqlite3 *db, MailSession *session);
+static time_t parse_ui_datetime(const char *text);
+static void run_due_scheduled_sends(sqlite3 *db, MailSession *session);
 
 static int message_reply_address(const char *from, char *address, size_t capacity)
 {
@@ -943,16 +1078,76 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
         secure_clear(recipient, sizeof(recipient));
         secure_clear(subject, sizeof(subject));
         return;
-    } else if (body_length == 0 && attachment_path[0] == '\0') {
+    }
+    char signature[2048] = {0}, empty2[2], empty3[2], empty4[2];
+    if (storage_feature_load(db, account->email, "signature", "default", signature, sizeof(signature),
+            empty2, sizeof(empty2), empty3, sizeof(empty3), empty4, sizeof(empty4)) == 0 && signature[0]) {
+        int added = snprintf(body + body_length, sizeof(body) - body_length,
+            "%s-- \n%s", body_length ? "\n\n" : "", signature);
+        if (added < 0 || (size_t)added >= sizeof(body) - body_length) {
+            draw_notice(LINES - 2, _("A assinatura excede o limite do corpo da mensagem."));
+            refresh(); (void)getch();
+            secure_clear(signature, sizeof(signature)); secure_clear(body, sizeof(body));
+            secure_clear(line, sizeof(line)); secure_clear(recipient, sizeof(recipient));
+            secure_clear(subject, sizeof(subject)); secure_clear(attachment_path, sizeof(attachment_path));
+            return;
+        }
+        body_length += (size_t)added;
+    }
+    secure_clear(signature, sizeof(signature));
+    if (body_length == 0 && attachment_path[0] == '\0') {
         mvprintw(LINES - 2, 2, _("Mensagem vazia; envio cancelado."));
-    } else if (network_smtp_send_full(account, username, secret, oauth2,
-                recipient, subject, body, reply_id, attachment_path, error, sizeof(error)) == 0) {
-        (void)storage_contact_save(db, account->email, recipient);
-        (void)storage_draft_delete(db, account->email);
-        mvprintw(LINES - 2, 2, _("E-mail enviado para %.*s."), COLS - 25, recipient);
     } else {
-        (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
-        draw_notice(LINES - 2, smtp_error_summary(error));
+        char send_choice[16] = {0};
+        int choice_result = ui_prompt(_("Type 1 to send now or 2 to schedule the message"),
+            send_choice, sizeof(send_choice));
+        if (choice_result == 0 && strcmp(send_choice, "2") == 0) {
+            char send_at[32] = {0};
+            if (ui_prompt(_("Schedule date and time (YYYY-MM-DD HH:MM)"), send_at, sizeof(send_at)) == 0) {
+                time_t when = parse_ui_datetime(send_at);
+                if (when > time(NULL)) {
+                    char id[96];
+                    static unsigned long schedule_sequence;
+                    (void)snprintf(id, sizeof(id), "%lld-%ld-%lu", (long long)when,
+                        (long)getpid(), ++schedule_sequence);
+                    if (storage_feature_save(db, account->email, "schedule", id,
+                            recipient, subject, body, attachment_path) == 0) {
+                        (void)storage_draft_delete(db, account->email);
+                        draw_notice(LINES - 2, _("Message scheduled."));
+                    } else {
+                        (void)storage_draft_save(db, account->email, recipient, subject, body,
+                            reply_id, attachment_path);
+                        draw_notice(LINES - 2, _("Could not schedule the message; draft kept."));
+                    }
+                } else {
+                    (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
+                    draw_notice(LINES - 2, _("Enter a valid future date and time; draft kept."));
+                }
+            } else {
+                (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
+                draw_notice(LINES - 2, _("Schedule cancelled; draft kept."));
+            }
+        } else if (choice_result == 0 && strcmp(send_choice, "1") == 0) {
+            if (network_smtp_send_full(account, username, secret, oauth2,
+                    recipient, subject, body, reply_id, attachment_path, error, sizeof(error)) == 0) {
+                (void)storage_contact_save(db, account->email, recipient);
+                (void)storage_draft_delete(db, account->email);
+                mvprintw(LINES - 2, 2, _("E-mail enviado para %.*s."), COLS - 25, recipient);
+            } else {
+                (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
+                draw_notice(LINES - 2, smtp_error_summary(error));
+            }
+        } else {
+            (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
+            draw_notice(LINES - 2, _("Envio cancelado; rascunho mantido."));
+            mvprintw(LINES - 1, 1, _("Pressione qualquer tecla para voltar."));
+            refresh(); (void)getch();
+            secure_clear(body, sizeof(body)); secure_clear(line, sizeof(line));
+            secure_clear(recipient, sizeof(recipient)); secure_clear(subject, sizeof(subject));
+            secure_clear(attachment_path, sizeof(attachment_path));
+            timeout(1000);
+            return;
+        }
     }
     mvprintw(LINES - 1, 1, _("Pressione qualquer tecla para voltar."));
     refresh(); (void)getch();
@@ -1209,7 +1404,7 @@ static void draw_login_screen(int rows, int cols)
     draw_clipped(3, 2, _("A conta não cria uma senha local. No primeiro acesso, informe a credencial do provedor."), cols - 4);
     if (rows < 12 || cols < 50) {
         draw_clipped(rows / 2, 2, _("Aumente o terminal para pelo menos 50 por 12."), cols - 4);
-        draw_clipped(rows - 1, 1, _("Q sair"), cols - 2);
+        mvprintw(rows - 1, 1, _("%c sair"), tui_keys[0]);
         refresh();
         return;
     }
@@ -1219,7 +1414,7 @@ static void draw_login_screen(int rows, int cols)
     mvaddstr(5, 2, _("CONTAS CADASTRADAS"));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     if (registered_account_count == 0) {
-        draw_clipped(7, 2, _("Nenhuma conta cadastrada. Pressione A para adicionar uma."), cols - 4);
+        mvprintw(7, 2, _("Nenhuma conta cadastrada. Pressione %c para adicionar uma."), tui_keys[1]);
     } else {
         size_t visible = rows > 10 ? (size_t)(rows - 10) : 1;
         if (account_selected < account_scroll) account_scroll = account_selected;
@@ -1256,9 +1451,11 @@ static void draw_login_screen(int rows, int cols)
     mvhline(rows - 2, 0, ACS_HLINE, cols);
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     if (cols >= 72)
-        mvaddstr(rows - 1, 1, _("↑/↓ escolher  Enter entrar  A cadastrar conta  Q sair"));
+        mvprintw(rows - 1, 1, _("↑/↓ escolher  Enter entrar  %c cadastrar conta  %c sair"),
+            tui_keys[1], tui_keys[0]);
     else
-        mvaddstr(rows - 1, 1, _("↑↓ escolher  Enter entrar  A conta  Q sair"));
+        mvprintw(rows - 1, 1, _("↑↓ escolher  Enter entrar  %c conta  %c sair"),
+            tui_keys[1], tui_keys[0]);
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     refresh();
 }
@@ -1268,11 +1465,45 @@ static int prompt_secret(int row, const char *label, char *secret, size_t capaci
     if (capacity < 2 || capacity > (size_t)INT_MAX) return -1;
     move(row, 0); clrtoeol();
     draw_clipped(row, 2, label, COLS - 4);
-    refresh(); noecho(); curs_set(1);
-    int result = getnstr(secret, (int)capacity - 1);
-    curs_set(0);
-    if (result == ERR) { secret[0] = '\0'; return -1; }
-    return secret[0] == '\0' ? 1 : 0;
+    refresh(); noecho(); curs_set(1); timeout(-1);
+    size_t used = 0;
+    secret[0] = '\0';
+    for (;;) {
+        wint_t input = 0;
+        int input_type = get_wch(&input);
+        if (input_type == ERR) {
+            secure_clear(secret, capacity);
+            curs_set(0); timeout(1000);
+            return -1;
+        }
+        if (input_type == OK && input == 27) {
+            secure_clear(secret, capacity);
+            curs_set(0); timeout(1000);
+            return -1;
+        }
+        if ((input_type == KEY_CODE_YES && input == KEY_ENTER) ||
+            (input_type == OK && (input == '\n' || input == '\r'))) break;
+        if ((input_type == KEY_CODE_YES && input == KEY_BACKSPACE) ||
+            (input_type == OK && (input == 127 || input == 8))) {
+            if (used > 0) {
+                do { used--; } while (used > 0 && ((unsigned char)secret[used] & 0xc0U) == 0x80U);
+                secret[used] = '\0';
+            }
+            continue;
+        }
+        if (input_type == OK && iswprint((wint_t)input)) {
+            char encoded[MB_LEN_MAX];
+            mbstate_t state = {0};
+            size_t bytes = wcrtomb(encoded, (wchar_t)input, &state);
+            if (bytes != (size_t)-1 && used + bytes < capacity) {
+                memcpy(secret + used, encoded, bytes);
+                used += bytes;
+                secret[used] = '\0';
+            } else beep();
+        }
+    }
+    curs_set(0); timeout(1000);
+    return used == 0 ? 1 : 0;
 }
 
 static int authenticate_imap(MailSession *session, const char *secret)
@@ -1376,11 +1607,14 @@ static void update_inbox(sqlite3 *db, MailSession *session)
     inbox_sync_task.done = 0;
     inbox_sync_task.discard_result = 0;
     inbox_sync_task.active = 1;
+    inbox_syncing = 1;
+    inbox_sync_error[0] = '\0';
     int thread_result = pthread_create(&inbox_sync_task.thread, NULL, inbox_sync_worker, &inbox_sync_task);
     if (thread_result == 0) {
         (void)pthread_detach(inbox_sync_task.thread);
     } else {
         inbox_sync_task.active = 0;
+        inbox_syncing = 0;
         secure_clear(inbox_sync_task.session.secret, sizeof(inbox_sync_task.session.secret));
         secure_clear(inbox_sync_task.cached_messages, sizeof(inbox_sync_task.cached_messages));
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
@@ -1452,6 +1686,7 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
     discard_result = inbox_sync_task.discard_result;
     inbox_sync_task.active = 0;
     inbox_sync_task.done = 0;
+    inbox_syncing = 0;
     secure_clear(inbox_sync_task.session.secret, sizeof(inbox_sync_task.session.secret));
     secure_clear(inbox_sync_task.cached_messages, sizeof(inbox_sync_task.cached_messages));
     secure_clear(&inbox_sync_task.result, sizeof(inbox_sync_task.result));
@@ -1495,7 +1730,11 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
             inbox_notice_until = time(NULL) + 12;
         }
     } else if (!discard_result && same_session) {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Falha ao atualizar: %.82s"), sync_error_summary(result.error));
+        if (!inbox_message_count) {
+            (void)snprintf(inbox_sync_error, sizeof(inbox_sync_error), "%s",
+                sync_error_summary(result.error));
+        }
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Falha ao atualizar: %.82s"), sync_error_summary(result.error));
         inbox_notice_until = time(NULL) + 10;
     }
     secure_clear(&result, sizeof(result));
@@ -1545,6 +1784,26 @@ static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessa
     }
 }
 
+static void snooze_selected_message(sqlite3 *db, MailSession *session)
+{
+    if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
+    const MailMessage *message = &inbox_messages[inbox_visible_messages[inbox_selected]];
+    time_t wake = time(NULL) + 24 * 60 * 60;
+    char name[320], wake_text[32], uid_text[32];
+    (void)snprintf(name, sizeof(name), "%s:%lu", inbox_mailbox, message->uid);
+    (void)snprintf(wake_text, sizeof(wake_text), "%lld", (long long)wake);
+    (void)snprintf(uid_text, sizeof(uid_text), "%lu", message->uid);
+    if (storage_feature_save(db, session->email, "snooze", name, wake_text,
+            inbox_mailbox, uid_text, "") != 0) {
+        draw_notice(LINES - 2, _("Não foi possível adiar a mensagem."));
+        refresh(); (void)getch();
+        return;
+    }
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Mensagem adiada por 24 horas."));
+    inbox_notice_until = time(NULL) + 5;
+    rebuild_inbox_view();
+}
+
 static int start_session(sqlite3 *db, const char *email, MailSession *session)
 {
     char mode[32] = {0};
@@ -1582,10 +1841,10 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
                session->oauth_client_id[0] != '\0') {
         char choice[8] = {0};
         mvaddstr(8, 2, _("1 senha do e-mail (salvar)  2 OAuth"));
-        mvaddstr(9, 2, _("Escolha (1/2): ")); refresh(); echo();
-        int choice_result = getnstr(choice, (int)sizeof(choice) - 1);
-        noecho();
-        if (choice_result == ERR || (strcmp(choice, "1") != 0 && strcmp(choice, "2") != 0)) {
+        int choice_result = prompt_value_at(9, 2, _("Escolha (1/2)"), NULL, NULL,
+            choice, sizeof(choice));
+        timeout(1000);
+        if (choice_result != 0 || (strcmp(choice, "1") != 0 && strcmp(choice, "2") != 0)) {
             secure_clear(password, sizeof(password));
             draw_notice(10, _("Entrada cancelada.")); refresh(); (void)getch(); return -1;
         }
@@ -1779,7 +2038,14 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
             if (strcasecmp(inbox_mailbox, mailboxes[selected]) != 0) {
                 stop_inbox_sync();
                 (void)snprintf(inbox_mailbox, sizeof(inbox_mailbox), "%s", mailboxes[selected]);
+                inbox_all_categories = strcasecmp(inbox_mailbox, "INBOX") != 0;
+                inbox_category = MAIL_CATEGORY_PRIMARY;
+                inbox_unread_only = inbox_starred_only = 0;
+                inbox_filter_from[0] = inbox_filter_subject[0] = '\0';
+                inbox_filter_after[0] = inbox_filter_before[0] = '\0';
                 inbox_search[0] = '\0';
+                inbox_remote_search = 0;
+                inbox_sync_error[0] = '\0';
                 inbox_message_count = 0;
                 inbox_uidvalidity = 0;
                 inbox_loaded = 0;
@@ -1807,9 +2073,12 @@ static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbo
     inbox_category = MAIL_CATEGORY_PRIMARY;
     inbox_unread_only = 0;
     inbox_starred_only = 0;
+    inbox_filter_from[0] = inbox_filter_subject[0] = '\0';
+    inbox_filter_after[0] = inbox_filter_before[0] = '\0';
     (void)snprintf(inbox_mailbox, sizeof(inbox_mailbox), "%s", mailbox);
     inbox_search[0] = '\0';
     inbox_remote_search = 0;
+    inbox_sync_error[0] = '\0';
     inbox_message_count = 0;
     inbox_uidvalidity = 0;
     inbox_loaded = 0;
@@ -1866,6 +2135,538 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     rebuild_inbox_view();
     (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu resultado(s) encontrados no servidor."), count);
     inbox_notice_until = time(NULL) + 5;
+}
+
+static int ui_prompt(const char *label, char *value, size_t capacity)
+{
+    return prompt_value_at(LINES - 3, 2, label, NULL, NULL, value, capacity);
+}
+
+static int ui_numbered_menu(const char *title, const char *const *options, size_t count)
+{
+    if (count == 0 || count > 9 || LINES < (int)count + 6) return -1;
+    erase();
+    attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
+    mvhline(0, 0, ' ', COLS);
+    draw_clipped(0, 2, title, COLS - 4);
+    attrset(COLOR_PAIR(UI_PAIR_BASE));
+    for (size_t i = 0; i < count; ++i) {
+        char line[512];
+        (void)snprintf(line, sizeof(line), "%zu. %s", i + 1, _(options[i]));
+        draw_clipped((int)i + 2, 2, line, COLS - 4);
+    }
+    attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
+    mvhline(LINES - 2, 0, ACS_HLINE, COLS);
+    refresh();
+    char answer[8] = {0};
+    if (ui_prompt(_("Escolha um número"), answer, sizeof(answer)) != 0 ||
+        answer[0] < '1' || answer[0] > '9' || answer[1] != '\0') return -1;
+    int selected = answer[0] - '1';
+    return (size_t)selected < count ? selected : -1;
+}
+
+static void show_feature_names(const char *title, char names[][256], size_t count)
+{
+    erase();
+    attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
+    mvhline(0, 0, ' ', COLS);
+    draw_clipped(0, 2, title, COLS - 4);
+    attrset(COLOR_PAIR(UI_PAIR_BASE));
+    int row = 2;
+    for (size_t i = 0; i < count && row < LINES - 2; ++i, ++row)
+        draw_clipped(row, 2, names[i], COLS - 4);
+    if (count == 0) draw_clipped(2, 2, _("Nenhum item salvo."), COLS - 4);
+    attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
+    mvhline(LINES - 2, 0, ACS_HLINE, COLS);
+    attrset(COLOR_PAIR(UI_PAIR_MUTED));
+    draw_clipped(LINES - 1, 2, _("Pressione qualquer tecla para voltar."), COLS - 4);
+    refresh();
+    (void)getch();
+}
+
+static void show_tui_help(int signed_in)
+{
+    char lines[16][256] = {{0}};
+    size_t count = 0;
+    if (!signed_in) {
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("↑/↓ ou J/K: selecionar uma conta"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("Enter ou clique duplo: abrir a conta"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: adicionar conta · Q: sair"), tui_keys[1]);
+    } else {
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("↑/↓ ou J/K: mover · Enter: abrir mensagem"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("Clique seleciona · clique duplo abre · roda move"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("1-6: Principal, Social, Promoções, Atualizações, Fóruns, Compras"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("/: filtro local · G: busca no servidor"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: não lidas · %c: sinalizadas · R: alternar leitura · *: sinalizar"), tui_keys[8], tui_keys[9]);
+        (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: excluir · %c: arquivar · %c: adiar · %c: agrupar conversas"), tui_keys[10], tui_keys[11], tui_keys[13], tui_keys[14]);
+        (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: atualizar · %c: pastas · %c: escrever · %c: trocar conta · %c: recursos"), tui_keys[3], tui_keys[7], tui_keys[4], tui_keys[2], tui_keys[15]);
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("Na mensagem: R responde · F encaminha · A baixa anexos"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("M: filtros, lote, exportação, assinatura, modelos, envios e backup"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("Envios agendados vencidos são enviados enquanto a TUI está aberta."));
+    }
+    (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: abrir ajuda · %c: sair"), 'H', tui_keys[0]);
+    erase();
+    attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
+    mvhline(0, 0, ' ', COLS);
+    draw_clipped(0, 2, _("AJUDA DA TUI"), COLS - 4);
+    attrset(COLOR_PAIR(UI_PAIR_BASE));
+    for (size_t i = 0; i < count && (int)i + 2 < LINES - 2; ++i)
+        draw_clipped((int)i + 2, 2, lines[i], COLS - 4);
+    attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
+    mvhline(LINES - 2, 0, ACS_HLINE, COLS);
+    attrset(COLOR_PAIR(UI_PAIR_MUTED));
+    draw_clipped(LINES - 1, 2, _("Pressione Esc para fechar a ajuda."), COLS - 4);
+    refresh();
+    timeout(-1);
+    while (getch() != 27) { }
+    timeout(1000);
+}
+
+static int valid_ui_date(const char *text)
+{
+    if (strlen(text) != 10 || text[4] != '-' || text[7] != '-') return 0;
+    for (size_t i = 0; i < 10; ++i)
+        if (i != 4 && i != 7 && !isdigit((unsigned char)text[i])) return 0;
+    struct tm parsed = {0};
+    char *end = strptime(text, "%Y-%m-%d", &parsed);
+    if (!end || *end) return 0;
+    char normalized[11];
+    return strftime(normalized, sizeof(normalized), "%Y-%m-%d", &parsed) == 10 &&
+        strcmp(normalized, text) == 0;
+}
+
+static void advanced_filter_dialog(void)
+{
+    char from[256], subject[256], after[16], before[16];
+    (void)snprintf(from, sizeof(from), "%s", inbox_filter_from);
+    (void)snprintf(subject, sizeof(subject), "%s", inbox_filter_subject);
+    (void)snprintf(after, sizeof(after), "%s", inbox_filter_after);
+    (void)snprintf(before, sizeof(before), "%s", inbox_filter_before);
+    if (ui_prompt(_("Advanced sender filter (type - to clear)"), from, sizeof(from)) == -2) return;
+    if (ui_prompt(_("Advanced subject filter (type - to clear)"), subject, sizeof(subject)) == -2) return;
+    if (ui_prompt(_("Date from YYYY-MM-DD (type - to clear)"), after, sizeof(after)) == -2) return;
+    if (ui_prompt(_("Date through YYYY-MM-DD (type - to clear)"), before, sizeof(before)) == -2) return;
+    if (strcmp(from, "-") == 0) from[0] = '\0';
+    if (strcmp(subject, "-") == 0) subject[0] = '\0';
+    if (strcmp(after, "-") == 0) after[0] = '\0';
+    if (strcmp(before, "-") == 0) before[0] = '\0';
+    if ((after[0] && !valid_ui_date(after)) || (before[0] && !valid_ui_date(before))) {
+        draw_notice(LINES - 2, _("Enter valid dates in YYYY-MM-DD format."));
+        refresh(); (void)getch(); return;
+    }
+    (void)snprintf(inbox_filter_from, sizeof(inbox_filter_from), "%s", from);
+    (void)snprintf(inbox_filter_subject, sizeof(inbox_filter_subject), "%s", subject);
+    (void)snprintf(inbox_filter_after, sizeof(inbox_filter_after), "%s", after);
+    (void)snprintf(inbox_filter_before, sizeof(inbox_filter_before), "%s", before);
+    inbox_saved_filter[0] = '\0';
+    inbox_selected = inbox_scroll = 0;
+    rebuild_inbox_view();
+}
+
+static void saved_filter_menu(sqlite3 *db)
+{
+    static const char *const choices[] = {"Aplicar filtro salvo", "Salvar filtros atuais", "Excluir filtro salvo", "Listar filtros salvos", "Limpar filtros"};
+    char name[256] = {0};
+    int action = ui_numbered_menu(_("FILTROS SALVOS"), choices, 5);
+    if (action < 0) return;
+    if (action == 3) {
+        char names[128][256] = {{0}}; size_t count = 0;
+        if (storage_feature_list(db, inbox_account, "filter", names, 128, &count) == 0)
+            show_feature_names(_("SAVED FILTERS"), names, count);
+        return;
+    }
+    if (action == 4) {
+        inbox_filter_from[0] = inbox_filter_subject[0] = inbox_filter_after[0] = inbox_filter_before[0] = '\0';
+        inbox_saved_filter[0] = '\0';
+        inbox_selected = inbox_scroll = 0;
+        rebuild_inbox_view();
+        return;
+    }
+    if (ui_prompt(_("Saved filter name"), name, sizeof(name)) != 0 || name[0] == '\0') return;
+    if (action == 1) {
+        if (!inbox_filter_from[0] && !inbox_filter_subject[0] && !inbox_filter_after[0] && !inbox_filter_before[0]) {
+            draw_notice(LINES - 2, _("Set at least one advanced filter before saving."));
+            refresh(); (void)getch(); return;
+        }
+        if (storage_feature_save(db, inbox_account, "filter", name,
+                inbox_filter_from, inbox_filter_subject, inbox_filter_after, inbox_filter_before) == 0)
+            draw_notice(LINES - 2, _("Filter saved."));
+        else draw_notice(LINES - 2, _("Could not save the filter."));
+        refresh(); (void)getch(); return;
+    }
+    if (action == 2) {
+        if (storage_feature_delete(db, inbox_account, "filter", name) == 0)
+            draw_notice(LINES - 2, _("Filter deleted."));
+        else draw_notice(LINES - 2, _("Saved filter not found."));
+        refresh(); (void)getch(); return;
+    }
+    char from[256] = {0}, subject[256] = {0}, after[16] = {0}, before[16] = {0};
+    if (storage_feature_load(db, inbox_account, "filter", name,
+            from, sizeof(from), subject, sizeof(subject), after, sizeof(after), before, sizeof(before)) != 0) {
+        draw_notice(LINES - 2, _("Saved filter not found.")); refresh(); (void)getch(); return;
+    }
+    (void)snprintf(inbox_filter_from, sizeof(inbox_filter_from), "%s", from);
+    (void)snprintf(inbox_filter_subject, sizeof(inbox_filter_subject), "%s", subject);
+    (void)snprintf(inbox_filter_after, sizeof(inbox_filter_after), "%s", after);
+    (void)snprintf(inbox_filter_before, sizeof(inbox_filter_before), "%s", before);
+    (void)snprintf(inbox_saved_filter, sizeof(inbox_saved_filter), "%s", name);
+    inbox_selected = inbox_scroll = 0;
+    rebuild_inbox_view();
+}
+
+static void batch_visible_messages(sqlite3 *db, MailSession *session)
+{
+    static const char *const choices[] = {"Marcar como lida", "Marcar como não lida", "Sinalizar", "Remover sinalização", "Arquivar", "Excluir"};
+    int selected_action = ui_numbered_menu(_("AÇÃO EM LOTE"), choices, 6);
+    if (selected_action < 0) return;
+    MailMessageAction action;
+    int remove_items = 0;
+    if (selected_action == 0) action = MAIL_ACTION_MARK_READ;
+    else if (selected_action == 1) action = MAIL_ACTION_MARK_UNREAD;
+    else if (selected_action == 2) action = MAIL_ACTION_STAR;
+    else if (selected_action == 3) action = MAIL_ACTION_UNSTAR;
+    else if (selected_action == 4) action = MAIL_ACTION_ARCHIVE, remove_items = 1;
+    else action = MAIL_ACTION_DELETE, remove_items = 1;
+    int threaded = inbox_threaded;
+    inbox_threaded = 0;
+    rebuild_inbox_view();
+    size_t count = inbox_visible_count;
+    if (count == 0) { inbox_threaded = threaded; return; }
+    char confirmation[128];
+    (void)snprintf(confirmation, sizeof(confirmation), _("Apply this action to %zu visible messages? Press Y to confirm."), count);
+    draw_notice(LINES - 2, confirmation); refresh(); timeout(-1);
+    int answer = getch(); timeout(1000);
+    if (answer != 'y' && answer != 'Y' && answer != 's' && answer != 'S') {
+        inbox_threaded = threaded; rebuild_inbox_view(); return;
+    }
+    unsigned long uids[MAILCLI_INBOX_LIMIT];
+    size_t uid_count = count;
+    for (size_t i = 0; i < count; ++i)
+        uids[i] = inbox_messages[inbox_visible_messages[i]].uid;
+    unsigned long changed_uids[MAILCLI_INBOX_LIMIT];
+    size_t changed_count = 0;
+    char error[256] = {0};
+    if (session_refresh_token(db, session) != 0) {
+        inbox_threaded = threaded;
+        rebuild_inbox_view();
+        draw_notice(LINES - 2, _("Não foi possível renovar a sessão da conta."));
+        refresh(); (void)getch(); return;
+    }
+    for (size_t i = 0; i < uid_count; ++i) {
+        if (network_imap_message_action_mailbox(&session->account, session->imap_username,
+                session->secret, session->oauth2, inbox_mailbox, uids[i], action,
+                error, sizeof(error)) == 0) {
+            changed_uids[changed_count++] = uids[i];
+            for (size_t j = 0; j < inbox_message_count; ++j) if (inbox_messages[j].uid == uids[i]) {
+                if (action == MAIL_ACTION_MARK_READ) inbox_messages[j].is_read = 1;
+                else if (action == MAIL_ACTION_MARK_UNREAD) inbox_messages[j].is_read = 0;
+                else if (action == MAIL_ACTION_STAR) inbox_messages[j].is_starred = 1;
+                else if (action == MAIL_ACTION_UNSTAR) inbox_messages[j].is_starred = 0;
+                break;
+            }
+        }
+    }
+    if (remove_items && changed_count) {
+        size_t retained = 0;
+        for (size_t i = 0; i < inbox_message_count; ++i) {
+            int remove = 0;
+            for (size_t j = 0; j < changed_count; ++j)
+                if (inbox_messages[i].uid == changed_uids[j]) { remove = 1; break; }
+            if (!remove) inbox_messages[retained++] = inbox_messages[i];
+        }
+        inbox_message_count = retained;
+    }
+    if (inbox_uidvalidity)
+        (void)storage_messages_save_recent_mailbox(db, session->email, inbox_mailbox,
+            inbox_uidvalidity, inbox_messages, inbox_message_count);
+    inbox_threaded = threaded; inbox_selected = inbox_scroll = 0; rebuild_inbox_view();
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu messages changed."), changed_count);
+    inbox_notice_until = time(NULL) + 6;
+}
+
+static void template_menu(sqlite3 *db, MailSession *session)
+{
+    static const char *const choices[] = {"Escrever usando um modelo", "Salvar rascunho como modelo", "Excluir modelo", "Listar modelos"};
+    char name[256] = {0};
+    int action = ui_numbered_menu(_("MODELOS"), choices, 4);
+    if (action < 0) return;
+    if (action == 3) {
+        char names[128][256] = {{0}}; size_t count = 0;
+        if (storage_feature_list(db, session->email, "template", names, 128, &count) == 0)
+            show_feature_names(_("TEMPLATES"), names, count);
+        return;
+    }
+    if (ui_prompt(_("Template name"), name, sizeof(name)) != 0 || name[0] == '\0') return;
+    if (action == 2) {
+        draw_notice(LINES - 2, storage_feature_delete(db, session->email, "template", name) == 0
+            ? _("Template deleted.") : _("Saved template not found."));
+        refresh(); (void)getch(); return;
+    }
+    if (action == 0) {
+        char subject[513] = {0}, body[8193] = {0}, empty3[2], empty4[2];
+        if (storage_feature_load(db, session->email, "template", name, subject, sizeof(subject),
+                body, sizeof(body), empty3, sizeof(empty3), empty4, sizeof(empty4)) != 0) {
+            draw_notice(LINES - 2, _("Saved template not found.")); refresh(); (void)getch(); return;
+        }
+        compose_message(db, &session->account, session->smtp_username, session->secret,
+            session->oauth2, NULL, subject, body, NULL);
+        secure_clear(body, sizeof(body));
+        return;
+    }
+    char recipient[256] = {0}, subject[513] = {0}, body[8193] = {0};
+    char reply_id[256] = {0}, attachment[512] = {0};
+    if (storage_draft_load(db, session->email, recipient, sizeof(recipient), subject, sizeof(subject),
+            body, sizeof(body), reply_id, sizeof(reply_id), attachment, sizeof(attachment)) != 0 ||
+        (!subject[0] && !body[0])) {
+        draw_notice(LINES - 2, _("Save a draft first, then save it as a template.")); refresh(); (void)getch(); return;
+    }
+    int saved = storage_feature_save(db, session->email, "template", name, subject, body, "", "");
+    draw_notice(LINES - 2, saved == 0 ? _("Template saved from the draft.") : _("Could not save the template."));
+    refresh(); (void)getch();
+    secure_clear(body, sizeof(body));
+}
+
+static void signature_menu(sqlite3 *db, MailSession *session)
+{
+    static const char *const choices[] = {"Ver assinatura atual", "Definir assinatura", "Remover assinatura"};
+    int action = ui_numbered_menu(_("ASSINATURA"), choices, 3);
+    if (action < 0) return;
+    if (action == 0) {
+        char signature[2048] = {0}, unused1[2] = {0}, unused2[2] = {0}, unused3[2] = {0};
+        if (storage_feature_load(db, session->email, "signature", "default", signature, sizeof(signature),
+                unused1, sizeof(unused1), unused2, sizeof(unused2), unused3, sizeof(unused3)) != 0) {
+            draw_notice(LINES - 2, _("Nenhuma assinatura configurada.")); refresh(); (void)getch(); return;
+        }
+        char lines[128][256] = {{0}};
+        size_t count = 0;
+        const char *start = signature;
+        while (*start && count < 128) {
+            const char *end = strchr(start, '\n');
+            size_t length = end ? (size_t)(end - start) : strlen(start);
+            if (length > sizeof(lines[count]) - 1) length = sizeof(lines[count]) - 1;
+            memcpy(lines[count], start, length);
+            count++;
+            start = end ? end + 1 : start + length;
+        }
+        show_feature_names(_("ASSINATURA ATUAL"), lines, count);
+        secure_clear(signature, sizeof(signature));
+        return;
+    }
+    if (action == 1) {
+        char signature[2048] = {0};
+        if (ui_prompt(_("Nova assinatura (uma linha)"), signature, sizeof(signature)) != 0 || signature[0] == '\0') {
+            secure_clear(signature, sizeof(signature));
+            return;
+        }
+        int saved = storage_feature_save(db, session->email, "signature", "default", signature, "", "", "");
+        draw_notice(LINES - 2, saved == 0 ? _("Assinatura salva.") : _("Não foi possível salvar a assinatura."));
+        refresh(); (void)getch();
+        secure_clear(signature, sizeof(signature));
+        return;
+    }
+    draw_notice(LINES - 2, storage_feature_delete(db, session->email, "signature", "default") == 0
+        ? _("Assinatura removida.") : _("Nenhuma assinatura configurada."));
+    refresh(); (void)getch();
+}
+
+static void run_due_scheduled_sends(sqlite3 *db, MailSession *session)
+{
+    static time_t next_check;
+    time_t now = time(NULL);
+    if (!session->active || now < next_check) return;
+    next_check = now + 30;
+    char names[128][256] = {{0}}; size_t count = 0, sent = 0;
+    if (storage_feature_list(db, session->email, "schedule", names, 128, &count) != 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        char *end = NULL;
+        long long when = strtoll(names[i], &end, 10);
+        if (end == names[i] || when > (long long)now) continue;
+        char recipient[256] = {0}, subject[513] = {0}, body[8193] = {0}, attachment[512] = {0}, error[256] = {0};
+        if (storage_feature_load(db, session->email, "schedule", names[i], recipient, sizeof(recipient),
+                subject, sizeof(subject), body, sizeof(body), attachment, sizeof(attachment)) != 0) continue;
+        if (session_refresh_token(db, session) == 0 && network_smtp_send_full(&session->account,
+                session->smtp_username, session->secret, session->oauth2, recipient, subject, body,
+                NULL, attachment[0] ? attachment : NULL, error, sizeof(error)) == 0) {
+            (void)storage_feature_delete(db, session->email, "schedule", names[i]);
+            (void)storage_contact_save(db, session->email, recipient);
+            sent++;
+        }
+        secure_clear(body, sizeof(body));
+    }
+    if (sent) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu scheduled message(s) sent."), sent);
+        inbox_notice_until = now + 8;
+    }
+}
+
+static time_t parse_ui_datetime(const char *text)
+{
+    struct tm parsed = {0};
+    char *end = strptime(text, "%Y-%m-%d %H:%M", &parsed);
+    if (!end || *end) return (time_t)-1;
+    parsed.tm_isdst = -1;
+    return mktime(&parsed);
+}
+
+static void scheduled_menu(sqlite3 *db, MailSession *session)
+{
+    static const char *const choices[] = {"Listar envios agendados", "Cancelar envio agendado"};
+    int action = ui_numbered_menu(_("ENVIOS AGENDADOS"), choices, 2);
+    if (action < 0) return;
+    char names[128][256] = {{0}}; size_t count = 0;
+    if (storage_feature_list(db, session->email, "schedule", names, 128, &count) != 0) return;
+    if (action == 0) {
+        char details[128][256] = {{0}};
+        for (size_t i = 0; i < count; ++i) {
+            char recipient[256] = {0}, subject[513] = {0}, body[2] = {0}, attachment[2] = {0};
+            char *end = NULL;
+            long long epoch = strtoll(names[i], &end, 10);
+            time_t scheduled = end == names[i] ? (time_t)0 : (time_t)epoch;
+            struct tm local;
+            char when[32] = "unknown time";
+            if (scheduled && localtime_r(&scheduled, &local))
+                (void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
+            if (storage_feature_load(db, session->email, "schedule", names[i], recipient, sizeof(recipient),
+                    subject, sizeof(subject), body, sizeof(body), attachment, sizeof(attachment)) == 0)
+                (void)snprintf(details[i], sizeof(details[i]), "%s · %.64s · %.100s · ID %.48s",
+                    when, recipient, subject, names[i]);
+            else (void)snprintf(details[i], sizeof(details[i]), "%s · ID %.48s", when, names[i]);
+        }
+        show_feature_names(_("MENSAGENS AGENDADAS"), details, count);
+        return;
+    }
+    if (action == 1) {
+        char id[256] = {0};
+        if (ui_prompt(_("Scheduled send ID to cancel"), id, sizeof(id)) != 0) return;
+        draw_notice(LINES - 2, storage_feature_delete(db, session->email, "schedule", id) == 0
+            ? _("Scheduled send cancelled.") : _("Scheduled send not found."));
+        refresh(); (void)getch(); return;
+    }
+}
+
+static void encrypted_backup_menu(void)
+{
+    static const char *const choices[] = {"Exportar cópia cifrada", "Importar cópia cifrada"};
+    char path[512] = {0};
+    int operation = ui_numbered_menu(_("CÓPIA DE SEGURANÇA CIFRADA"), choices, 2);
+    if (operation < 0) return;
+    if (ui_prompt(_("Backup file path"), path, sizeof(path)) != 0 || path[0] == '\0') return;
+    (void)def_prog_mode();
+    endwin();
+    int result = cli_config_backup_run(operation == 0 ? "export" : "import", path);
+    (void)reset_prog_mode();
+    (void)refresh();
+    clearok(stdscr, TRUE);
+    if (result != 0) draw_notice(LINES - 2, _("Encrypted backup operation failed."));
+    else draw_notice(LINES - 2, _("Encrypted backup operation completed."));
+    refresh(); (void)getch();
+}
+
+static int write_export_file(const char *path, const char *format)
+{
+    int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+        S_IRUSR | S_IWUSR);
+    if (descriptor < 0) return -1;
+    FILE *file = fdopen(descriptor, "w");
+    if (file == NULL) { (void)close(descriptor); (void)unlink(path); return -1; }
+    int ok = 1;
+    if (strcmp(format, "csv") == 0) {
+        if (fputs("uid,read,starred,date,from,subject,body\n", file) < 0) ok = 0;
+        for (size_t i = 0; ok && i < inbox_visible_count; ++i) {
+            const MailMessage *m = &inbox_messages[inbox_visible_messages[i]];
+            if (fprintf(file, "%lu,%s,%s,", m->uid, m->is_read ? "true" : "false",
+                    m->is_starred ? "true" : "false") < 0) ok = 0;
+            const char *fields[] = {m->date, m->from, m->subject, m->body};
+            for (size_t j = 0; ok && j < 4; ++j) {
+                if (fputc('"', file) == EOF) { ok = 0; break; }
+                for (const char *p = fields[j]; *p; ++p) {
+                    if (*p == '"' && fputc('"', file) == EOF) { ok = 0; break; }
+                    if (fputc(*p, file) == EOF) { ok = 0; break; }
+                }
+                if (fputc('"', file) == EOF || fputc(j == 3 ? '\n' : ',', file) == EOF) ok = 0;
+            }
+        }
+    } else {
+        struct json_object *array = json_object_new_array();
+        if (array == NULL) ok = 0;
+        for (size_t i = 0; ok && i < inbox_visible_count; ++i) {
+            const MailMessage *m = &inbox_messages[inbox_visible_messages[i]];
+            struct json_object *item = json_object_new_object();
+            if (item == NULL) { ok = 0; break; }
+            json_object_object_add(item, "uid", json_object_new_uint64(m->uid));
+            json_object_object_add(item, "read", json_object_new_boolean(m->is_read));
+            json_object_object_add(item, "starred", json_object_new_boolean(m->is_starred));
+            json_object_object_add(item, "date", json_object_new_string(m->date));
+            json_object_object_add(item, "from", json_object_new_string(m->from));
+            json_object_object_add(item, "subject", json_object_new_string(m->subject));
+            json_object_object_add(item, "body", json_object_new_string(m->body));
+            json_object_array_add(array, item);
+        }
+        if (ok && fputs(json_object_to_json_string_ext(array, JSON_C_TO_STRING_PRETTY), file) < 0) ok = 0;
+        if (array) json_object_put(array);
+    }
+    if (fclose(file) != 0) ok = 0;
+    if (!ok) (void)unlink(path);
+    return ok ? 0 : -1;
+}
+
+static void export_menu(sqlite3 *db, MailSession *session)
+{
+    char format[16] = {0}, path[512] = {0};
+    if (ui_prompt(_("Export visible messages: csv, json, or eml"), format, sizeof(format)) != 0) return;
+    if (strcmp(format, "eml") == 0) {
+        if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
+        const MailMessage *message = &inbox_messages[inbox_visible_messages[inbox_selected]];
+        const char *home = getenv("HOME");
+        if (home) (void)snprintf(path, sizeof(path), "%s/Downloads", home);
+        if (prompt_value_at(LINES - 3, 2, _("Existing folder for EML export"), NULL,
+                path[0] ? path : NULL, path, sizeof(path)) != 0 || path[0] == '\0') return;
+        char filename[128] = {0}, error[256] = {0};
+        if (session_refresh_token(db, session) == 0 && network_imap_export_message_eml(
+                &session->account, session->imap_username, session->secret, session->oauth2,
+                inbox_mailbox, message->uid, path, filename, sizeof(filename), error, sizeof(error)) == 0) {
+            (void)snprintf(inbox_notice, sizeof(inbox_notice), _("EML saved: %s/%s"), path, filename);
+        } else (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", error[0] ? error : _("Could not export the selected message."));
+        inbox_notice_until = time(NULL) + 8;
+        return;
+    }
+    if (strcmp(format, "csv") != 0 && strcmp(format, "json") != 0) {
+        draw_notice(LINES - 2, _("Choose csv, json, or eml.")); refresh(); (void)getch(); return;
+    }
+    if (ui_prompt(_("New output file path (existing files are not overwritten)"), path, sizeof(path)) != 0 || path[0] == '\0') return;
+    if (write_export_file(path, format) == 0)
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Exported %zu visible messages to %s."), inbox_visible_count, path);
+    else (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Could not create the export file."));
+    inbox_notice_until = time(NULL) + 8;
+}
+
+static void open_tools_menu(sqlite3 *db, MailSession *session)
+{
+    static const char *const choices[] = {"Filtros avançados e salvos", "Ações em lote nas mensagens visíveis",
+        "Exportar mensagens", "Assinatura de envio", "Modelos de mensagem", "Envios agendados", "Cópia cifrada da conta"};
+    int choice = ui_numbered_menu(_("MAIS RECURSOS"), choices, 7);
+    if (choice < 0) return;
+    switch (choice) {
+    case 0: {
+        static const char *const filter_choices[] = {"Definir filtros avançados", "Gerenciar filtros salvos", "Limpar todos os filtros"};
+        int action = ui_numbered_menu(_("FILTROS"), filter_choices, 3);
+        if (action == 0) advanced_filter_dialog();
+        else if (action == 1) saved_filter_menu(db);
+        else if (action == 2) {
+            inbox_filter_from[0] = inbox_filter_subject[0] = inbox_filter_after[0] = inbox_filter_before[0] = '\0';
+            inbox_saved_filter[0] = '\0'; inbox_search[0] = '\0';
+            inbox_selected = inbox_scroll = 0; rebuild_inbox_view();
+        }
+        break;
+    }
+    case 1: batch_visible_messages(db, session); break;
+    case 2: export_menu(db, session); break;
+    case 3: signature_menu(db, session); break;
+    case 4: template_menu(db, session); break;
+    case 5: scheduled_menu(db, session); break;
+    case 6: encrypted_backup_menu(); break;
+    default: break;
+    }
 }
 
 static int mailbox_matches_nav(int nav, const char *mailbox)
@@ -2031,6 +2832,7 @@ int ui_run(void)
 
     (void)setlocale(LC_ALL, "");
     if (MB_CUR_MAX == 1) (void)setlocale(LC_ALL, "C.UTF-8");
+    load_tui_keybindings();
     (void)umask(0077);
     db_path = storage_default_path();
     if (db_path == NULL || storage_open(&db, db_path) != 0 ||
@@ -2039,6 +2841,7 @@ int ui_run(void)
         if (db != NULL) sqlite3_close(db);
         return 1;
     }
+    active_db = db;
     if (initscr() == NULL) {
         sqlite3_close(db);
         return 1;
@@ -2059,27 +2862,32 @@ int ui_run(void)
         if (session.active) draw_screen(rows, cols, account_count);
         else draw_login_screen(rows, cols);
         key = getch();
+        if (key == 'h' || key == 'H') {
+            show_tui_help(session.active);
+            continue;
+        }
         if (session.active && !inbox_remote_search && time(NULL) >= next_background_sync) {
             next_background_sync = time(NULL) + 120;
             update_inbox(db, &session);
             continue;
         }
+        if (session.active) run_due_scheduled_sends(db, &session);
         if (key == KEY_MOUSE) {
             (void)handle_mouse_event(&session, db, rows, cols);
-        } else if (key == 'q' || key == 'Q' || key == 3) {
+        } else if (tui_key_pressed(key, 0) || key == 3) {
             running = false;
         } else if (!session.active) {
             if ((key == KEY_DOWN || key == 'j') && registered_account_count > 0 &&
                 account_selected + 1 < registered_account_count) account_selected++;
             else if ((key == KEY_UP || key == 'k') && account_selected > 0) account_selected--;
-            else if (key == 'a' || key == 'A') {
+            else if (tui_key_pressed(key, 1)) {
                 account_form(db, &account_count);
                 (void)refresh_account_list(db);
-            } else if ((key == KEY_ENTER || key == '\n' || key == '\r' || key == 'l' || key == 'L') &&
+            } else if ((key == KEY_ENTER || key == '\n' || key == '\r' || tui_key_pressed(key, 3)) &&
                        registered_account_count > 0) {
                 (void)start_session(db, registered_accounts[account_selected], &session);
             }
-        } else if (key == 's' || key == 'S') {
+        } else if (tui_key_pressed(key, 2)) {
             stop_inbox_sync();
             clear_session(&session);
             secure_clear(inbox_messages, sizeof(inbox_messages));
@@ -2092,35 +2900,36 @@ int ui_run(void)
             inbox_visible_count = 0;
             inbox_uidvalidity = 0;
             inbox_notice[0] = '\0';
+            inbox_sync_error[0] = '\0';
             inbox_notice_until = 0;
             known_mailbox_count = 0;
-        } else if (key == 'a' || key == 'A') {
+        } else if (tui_key_pressed(key, 1)) {
             account_form(db, &account_count);
             (void)refresh_account_list(db);
-        } else if (key == 'l' || key == 'L') {
+        } else if (tui_key_pressed(key, 3)) {
             if (inbox_remote_search) search_remote_mailbox(db, &session);
             else update_inbox(db, &session);
-        } else if (key == 'i' || key == 'I') {
+        } else if (tui_key_pressed(key, 5)) {
             activate_sidebar_item(db, &session, NAV_INBOX);
-        } else if (key == 'p' || key == 'P') {
+        } else if (tui_key_pressed(key, 6)) {
             activate_sidebar_item(db, &session, NAV_PURCHASES);
-        } else if (key == 'f' || key == 'F') {
+        } else if (tui_key_pressed(key, 7)) {
             choose_mailbox(db, &session);
-        } else if (key == 'u' || key == 'U') {
+        } else if (tui_key_pressed(key, 8)) {
             inbox_unread_only = !inbox_unread_only;
             inbox_selected = inbox_scroll = 0;
             rebuild_inbox_view();
-        } else if (key == 'v' || key == 'V') {
+        } else if (tui_key_pressed(key, 9)) {
             inbox_starred_only = !inbox_starred_only;
             inbox_selected = inbox_scroll = 0;
             rebuild_inbox_view();
-        } else if (key >= '1' && key <= '6') {
+        } else if (key >= '1' && key <= '6' && strcasecmp(inbox_mailbox, "INBOX") == 0) {
             inbox_category = (MailCategory)(key - '1');
             inbox_all_categories = 0;
             sidebar_selected = inbox_category == MAIL_CATEGORY_PURCHASES ? NAV_PURCHASES : NAV_INBOX;
             inbox_selected = inbox_scroll = 0;
             rebuild_inbox_view();
-        } else if (key == 'c' || key == 'C') {
+        } else if (tui_key_pressed(key, 4)) {
             if (session_refresh_token(db, &session) == 0)
                 compose_message(db, &session.account, session.smtp_username,
                                 session.secret, session.oauth2, NULL, NULL, NULL, NULL);
@@ -2133,11 +2942,11 @@ int ui_run(void)
             const MailMessage *selected = &inbox_messages[inbox_visible_messages[inbox_selected]];
             act_on_selected_message(db, &session,
                 selected->is_starred ? MAIL_ACTION_UNSTAR : MAIL_ACTION_STAR);
-        } else if ((key == 'd' || key == 'D') && inbox_visible_count > 0) {
+        } else if (tui_key_pressed(key, 10) && inbox_visible_count > 0) {
             act_on_selected_message(db, &session, MAIL_ACTION_DELETE);
-        } else if ((key == 'e' || key == 'E') && inbox_visible_count > 0) {
+        } else if (tui_key_pressed(key, 11) && inbox_visible_count > 0) {
             act_on_selected_message(db, &session, MAIL_ACTION_ARCHIVE);
-        } else if (key == '/') {
+        } else if (tui_key_pressed(key, 12)) {
             char query[sizeof(inbox_search)] = {0};
             int column = COLS >= 100 ? COLS / 4 + 2 : 2;
             (void)snprintf(query, sizeof(query), "%s", inbox_search);
@@ -2154,6 +2963,14 @@ int ui_run(void)
             }
         } else if (key == 'g' || key == 'G') {
             search_remote_mailbox(db, &session);
+        } else if (tui_key_pressed(key, 13) && inbox_visible_count > 0) {
+            snooze_selected_message(db, &session);
+        } else if (tui_key_pressed(key, 14)) {
+            inbox_threaded = !inbox_threaded;
+            inbox_selected = inbox_scroll = 0;
+            rebuild_inbox_view();
+        } else if (tui_key_pressed(key, 15)) {
+            open_tools_menu(db, &session);
         } else if ((key == KEY_DOWN || key == 'j') && inbox_visible_count > 0) {
             if (inbox_selected + 1 < inbox_visible_count) {
                 inbox_selected++;
@@ -2168,7 +2985,11 @@ int ui_run(void)
             show_message(db, &session,
                 &inbox_messages[inbox_visible_messages[inbox_selected]]);
         } else if (key == KEY_F(1)) {
-            draw_notice(LINES - 1, _("Clique seleciona · duplo clique abre · ↑/↓ mover · 1-6 categorias · / buscar local · G busca no servidor · U não lidas · V sinalizadas · F pastas · L atualizar · Q sair"));
+            char help_line[512];
+            (void)snprintf(help_line, sizeof(help_line), _("%c busca local · G busca no servidor · %c não lidas · %c sinalizadas · %c exclui · %c arquiva · %c adia · %c conversas · %c recursos · %c atualiza · %c escreve · %c troca · %c sai"),
+                tui_keys[12], tui_keys[8], tui_keys[9], tui_keys[10], tui_keys[11],
+                tui_keys[13], tui_keys[14], tui_keys[15], tui_keys[3], tui_keys[4], tui_keys[2], tui_keys[0]);
+            draw_notice(LINES - 1, help_line);
             refresh();
             (void)getch();
         }
@@ -2177,6 +2998,7 @@ int ui_run(void)
     endwin();
     clear_session(&session);
     secure_clear(inbox_messages, sizeof(inbox_messages));
+    active_db = NULL;
     oauth_clear_session_cache();
     sqlite3_close(db);
     return 0;

@@ -264,6 +264,39 @@ void oauth_forget(const char *email)
 int oauth_set_client_secret(const char *email, const char *secret)
 { return secret == NULL || secret[0] == '\0' ? 0 : secret_put(email, "client-secret", secret); }
 
+static int credential_kind_valid(const char *kind)
+{
+    static const char *const kinds[] = {
+        "password", "refresh", "client-secret", "login-mode", "client-secret-configured"
+    };
+    if (kind == NULL) return 0;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i)
+        if (strcmp(kind, kinds[i]) == 0) return 1;
+    return 0;
+}
+
+int oauth_credential_export(const char *email, const char *kind, char *value, size_t capacity)
+{
+    if (!credential_kind_valid(kind) || email == NULL || value == NULL || capacity == 0) return -1;
+    char *stored = secret_get_session(email, kind);
+    value[0] = '\0';
+    if (stored == NULL) return 1;
+    size_t length = strlen(stored);
+    int result = length < capacity ? 0 : -1;
+    if (result == 0) memcpy(value, stored, length + 1);
+    secret_password_free(stored);
+    return result;
+}
+
+int oauth_credential_import(const char *email, const char *kind, const char *value)
+{
+    if (!credential_kind_valid(kind) || email == NULL || value == NULL || value[0] == '\0') return -1;
+    if (secret_put(email, kind, value) != 0) return -1;
+    if (strcmp(kind, "refresh") == 0 || strcmp(kind, "client-secret") == 0)
+        cache_session_secret(email, kind, value);
+    return 0;
+}
+
 static int refresh_token(const Account *a, const char *refresh, const char *client_secret,
                          char *access, size_t cap, char *new_refresh, size_t refresh_cap,
                          char *error, size_t ecap)

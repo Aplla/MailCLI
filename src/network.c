@@ -1070,6 +1070,75 @@ attachment_fail:
     return -1;
 }
 
+int network_imap_export_message_eml(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char *filename, size_t filename_size,
+                                char *error, size_t error_size)
+{
+    CURL *curl = NULL;
+    MailBuffer response = {.limit = 14U * 1024U * 1024U};
+    char url[512], command[128], path[PATH_MAX];
+    struct stat info;
+    if (filename != NULL && filename_size > 0) filename[0] = '\0';
+    if (error != NULL && error_size > 0) error[0] = '\0';
+    if (account == NULL || mailbox == NULL || directory == NULL || uid == 0 ||
+        filename == NULL || filename_size == 0 || stat(directory, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        if (error && error_size) (void)snprintf(error, error_size, "Pasta de destino inválida.");
+        return -1;
+    }
+    if (!ensure_curl_global() || (curl = curl_easy_init()) == NULL) {
+        if (error && error_size) (void)snprintf(error, error_size,
+            "Não foi possível iniciar a conexão IMAP para exportar a mensagem.");
+        return -1;
+    }
+    if (configure_mail_transfer(curl, account, username, secret, oauth2, mailbox,
+            url, sizeof(url), error, error_size) != 0) goto eml_fail;
+    (void)snprintf(command, sizeof(command), "UID FETCH %lu BODY.PEEK[]", uid);
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, command) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
+        curl_easy_perform(curl) != CURLE_OK || response.failed || response.data == NULL) goto eml_fail;
+    char *literal = strstr(response.data, "BODY[] {");
+    if (literal == NULL) literal = strstr(response.data, "BODY.PEEK[] {");
+    char *literal_start = literal ? strchr(literal, '{') : NULL;
+    char *literal_end = literal_start ? strchr(literal_start, '}') : NULL;
+    if (literal_end == NULL || literal_end + 2 >= response.data + response.length ||
+        literal_end[1] != '\r' || literal_end[2] != '\n') goto eml_fail;
+    errno = 0;
+    char *length_end = NULL;
+    unsigned long raw_length = strtoul(literal_start + 1, &length_end, 10);
+    if (errno == ERANGE || length_end != literal_end || raw_length > 14U * 1024U * 1024U) goto eml_fail;
+    const char *raw = literal_end + 3;
+    if ((size_t)(response.data + response.length - raw) < raw_length) goto eml_fail;
+    char leaf[64];
+    (void)snprintf(leaf, sizeof(leaf), "mailcli-%lu.eml", uid);
+    int n = snprintf(path, sizeof(path), "%s/%s", directory, leaf);
+    if (n < 0 || (size_t)n >= sizeof(path) || strlen(leaf) >= filename_size) goto eml_fail;
+    int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+        S_IRUSR | S_IWUSR);
+    if (descriptor < 0) {
+        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível criar o arquivo .eml.");
+        goto eml_fail;
+    }
+    size_t written = 0;
+    while (written < raw_length) {
+        ssize_t amount = write(descriptor, raw + written, (size_t)raw_length - written);
+        if (amount < 0 && errno == EINTR) continue;
+        if (amount <= 0) { (void)close(descriptor); (void)unlink(path); goto eml_fail; }
+        written += (size_t)amount;
+    }
+    if (close(descriptor) != 0) { (void)unlink(path); goto eml_fail; }
+    (void)snprintf(filename, filename_size, "%s", leaf);
+    free(response.data);
+    curl_easy_cleanup(curl);
+    return 0;
+eml_fail:
+    if (error && error_size && error[0] == '\0')
+        (void)snprintf(error, error_size, "Não foi possível exportar a mensagem como .eml.");
+    free(response.data);
+    curl_easy_cleanup(curl);
+    return -1;
+}
+
 int network_imap_fetch_mailbox_cached(const Account *account, const char *username, const char *secret,
                               int oauth2, const char *mailbox, const MailMessage *cached_messages,
                               size_t cached_count, unsigned long cached_uidvalidity,
@@ -1246,7 +1315,8 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
         if (cached_messages != NULL && cached_uidvalidity == parsed_validity) {
             for (size_t old_index = 0; old_index < cached_count; ++old_index) {
                 if (cached_messages[old_index].uid == uid &&
-                    cached_messages[old_index].category != MAIL_CATEGORY_UNKNOWN) {
+                    (account->provider != MAIL_PROVIDER_GMAIL || strcasecmp(mailbox, "INBOX") != 0 ||
+                     cached_messages[old_index].category != MAIL_CATEGORY_UNKNOWN)) {
                     cached = &cached_messages[old_index];
                     break;
                 }
