@@ -43,7 +43,7 @@ mailcli draft pessoa@gmail.com save destino@example.net "Assunto" "Texto do rasc
 
 O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-search TERMO` filtra o cache já baixado; `search` executa uma busca remota na pasta indicada. Se a rede falhar durante `inbox`, o CLI tenta exibir a cópia local disponível. As ações aceitas por `act` são `ler`, `nao-lida`, `sinalizar`, `dessinalizar`, `excluir` e `arquivar`.
 
-## Recursos do MailCLI 1.2
+## Recursos do MailCLI 1.3
 
 As buscas do inbox aceitam `--from`, `--subject`, `--after AAAA-MM-DD` e `--before AAAA-MM-DD`. Salve esses critérios com `mailcli filter save EMAIL NOME ...` e aplique-os com `mailcli inbox EMAIL --filter NOME`. Use `--format csv` ou `--format json` para exportar os resultados da listagem. `mailcli read` mostra o corpo da mensagem como texto; `mailcli attachments` salva anexos e `mailcli export EMAIL UID` salva a mensagem completa no formato EML, sem sobrescrever arquivos existentes.
 
