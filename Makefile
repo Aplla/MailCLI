@@ -9,6 +9,7 @@ LDLIBS += -pthread
 TARGET := build/mailcli
 SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
+DEPFILES := $(OBJECTS:.o=.d)
 TEST_TARGET := build/test_storage
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
@@ -21,7 +22,9 @@ $(TARGET): $(OBJECTS)
 
 build/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+-include $(DEPFILES)
 
 debug: CFLAGS := -O0 -g3 -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -fsanitize=address,undefined
 debug: LDFLAGS += -fsanitize=address,undefined

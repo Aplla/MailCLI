@@ -69,9 +69,18 @@ int storage_open(sqlite3 **db, const char *path)
     int result;
     sqlite3_stmt *version_statement = NULL;
     int schema_version = 0;
+    int path_status;
+    struct stat path_info;
     if (db == NULL || path == NULL) return -1;
     *db = NULL;
-    result = sqlite3_open_v2(path, db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
+    path_status = lstat(path, &path_info);
+    if ((path_status == 0 && !S_ISREG(path_info.st_mode)) ||
+        (path_status != 0 && errno != ENOENT)) {
+        fprintf(stderr, "O caminho do banco é inválido ou não é um arquivo regular.\n");
+        return -1;
+    }
+    result = sqlite3_open_v2(path, db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+        SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, NULL);
     if (result != SQLITE_OK) {
         fprintf(stderr, "Não foi possível abrir o banco: %s\n", *db != NULL ? sqlite3_errmsg(*db) : "erro de alocação");
         if (*db != NULL) sqlite3_close(*db);
@@ -326,7 +335,11 @@ int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const c
     while (result == SQLITE_OK && (result = sqlite3_step(statement)) == SQLITE_ROW) {
         MailMessage *message = &messages[*message_count];
         *uidvalidity = (unsigned long)sqlite3_column_int64(statement, 0);
-        if (sqlite3_column_type(statement, 1) == SQLITE_NULL) continue;
+        if (sqlite3_column_type(statement, 1) == SQLITE_NULL) {
+            /* The LEFT JOIN row still carries UIDVALIDITY for an empty cache. */
+            result = SQLITE_OK;
+            continue;
+        }
         message->uid = (unsigned long)sqlite3_column_int64(statement, 1);
         (void)snprintf(message->from, sizeof(message->from), "%s", sqlite3_column_text(statement, 2));
         (void)snprintf(message->subject, sizeof(message->subject), "%s", sqlite3_column_text(statement, 3));
@@ -361,8 +374,15 @@ int storage_account_add(sqlite3 *db, const Account *account)
     int result;
     if (db == NULL || account == NULL || account->email == NULL || account->display_name == NULL ||
         account->imap_host == NULL || account->smtp_host == NULL || account->tls_ca_file == NULL ||
+        !provider_valid_email(account->email) || !provider_valid_host(account->imap_host) ||
+        !provider_valid_host(account->smtp_host) || strlen(account->display_name) > 255 ||
+        (account->oauth_client_id != NULL && strlen(account->oauth_client_id) > 512) ||
         resolve_ca_file(account->tls_ca_file, ca_path, sizeof(ca_path)) != 0 || account->imap_port < 1 ||
-        account->imap_port > 65535 || account->smtp_port < 1 || account->smtp_port > 65535) return -1;
+        account->imap_port > 65535 || account->smtp_port < 1 || account->smtp_port > 65535 ||
+        account->provider < MAIL_PROVIDER_CUSTOM || account->provider > MAIL_PROVIDER_ZOHO ||
+        account->provider == MAIL_PROVIDER_PROTON_UNSUPPORTED ||
+        (account->imap_security != MAIL_SECURITY_IMPLICIT_TLS && account->imap_security != MAIL_SECURITY_STARTTLS) ||
+        (account->smtp_security != MAIL_SECURITY_IMPLICIT_TLS && account->smtp_security != MAIL_SECURITY_STARTTLS)) return -1;
     result = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, account->email, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, account->display_name, -1, SQLITE_TRANSIENT);

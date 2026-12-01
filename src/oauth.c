@@ -58,17 +58,33 @@ static size_t collect(char *ptr, size_t size, size_t count, void *userdata)
 static int http_post(const char *url, const char *body, HttpBuffer *out)
 {
     CURL *c = curl_easy_init(); CURLcode rc; struct curl_slist *headers = NULL;
-    if (!c) return -1;
+    int result = -1;
+    if (!c || !url || !body || !out) { if (c) curl_easy_cleanup(c); return -1; }
     headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
-    curl_easy_setopt(c, CURLOPT_URL, url); curl_easy_setopt(c, CURLOPT_POST, 1L);
-    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body); curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect); curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L); curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (!headers) goto done;
+#define HTTP_SETOPT(option, value) do { \
+    rc = curl_easy_setopt(c, option, value); \
+    if (rc != CURLE_OK) goto done; \
+} while (0)
+    HTTP_SETOPT(CURLOPT_URL, url);
+    HTTP_SETOPT(CURLOPT_POST, 1L);
+    HTTP_SETOPT(CURLOPT_POSTFIELDS, body);
+    HTTP_SETOPT(CURLOPT_HTTPHEADER, headers);
+    HTTP_SETOPT(CURLOPT_WRITEFUNCTION, collect);
+    HTTP_SETOPT(CURLOPT_WRITEDATA, out);
+    HTTP_SETOPT(CURLOPT_CONNECTTIMEOUT, 20L);
+    HTTP_SETOPT(CURLOPT_TIMEOUT, 30L);
+    HTTP_SETOPT(CURLOPT_NOSIGNAL, 1L);
+    HTTP_SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
+    HTTP_SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
+#undef HTTP_SETOPT
     rc = curl_easy_perform(c);
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &out->status);
-    curl_slist_free_all(headers); curl_easy_cleanup(c);
-    return rc == CURLE_OK && out->status >= 200 && out->status < 300 ? 0 : -1;
+    if (rc == CURLE_OK && curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &out->status) == CURLE_OK &&
+        out->status >= 200 && out->status < 300) result = 0;
+done:
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(c);
+    return result;
 }
 static const char *jstr(struct json_object *obj, const char *key)
 {
@@ -87,7 +103,16 @@ static void oauth_error_code(const char *json, char *output, size_t capacity)
 {
     struct json_object *o = json_tokener_parse(json ? json : "");
     const char *code = o ? jstr(o, "error") : NULL;
-    if (capacity) (void)snprintf(output, capacity, "%s", code ? code : "resposta inválida");
+    if (capacity && output != NULL) {
+        const char *source = code ? code : "resposta inválida";
+        size_t used = 0;
+        while (source[used] && used + 1 < capacity) {
+            unsigned char ch = (unsigned char)source[used];
+            output[used] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : ' ';
+            used++;
+        }
+        output[used] = '\0';
+    }
     if (o) json_object_put(o);
 }
 static void oauth_error_description(const char *json, char *output, size_t capacity)
@@ -400,6 +425,10 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
     challenge[strcspn(challenge, "=")] = '\0';
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { set_error(error, ecap, "Não foi possível abrir o callback local do Gmail OAuth."); goto done; }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        set_error(error, ecap, "Não foi possível proteger o callback local do Gmail OAuth.");
+        goto done;
+    }
     memset(&addr, 0, sizeof(addr)); addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = 0;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0 ||
         getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
@@ -438,7 +467,7 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
     char *decoded_code = curl_easy_unescape(c, codepos, 0, NULL), *decoded_state = curl_easy_unescape(c, statepos, 0, NULL);
     if (!decoded_code || !decoded_state || strcmp(decoded_state, state) != 0) { curl_free(decoded_code);curl_free(decoded_state); set_error(error, ecap, "Resposta OAuth inválida: o state do callback não confere."); goto done; }
     { const char *msg = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nAutorização concluída. Pode voltar ao mailcli.\n";
-      (void)send(client, msg, strlen(msg), 0); }
+      (void)send(client, msg, strlen(msg), MSG_NOSIGNAL); }
     char *id2 = form(c, a->oauth_client_id), *cod = form(c, decoded_code), *ver = form(c, verifier), *rd = form(c, redirect), *cs = client_secret && *client_secret ? form(c, client_secret) : NULL;
     curl_free(decoded_code);curl_free(decoded_state);
     if (!id2 || !cod || !ver || !rd) {
@@ -503,9 +532,32 @@ static int device_code(const Account *a, const char *client_secret, char *access
     struct json_object *o=json_tokener_parse(out.data); clear_http(&out); if (!o) {curl_easy_cleanup(c);return -1;}
     const char *dc=jstr(o,"device_code"), *uc=jstr(o,"user_code"), *uri=jstr(o,"verification_uri");
     struct json_object *v=NULL; int interval=5, expires=900;
-    if (json_object_object_get_ex(o,"interval",&v)) interval=json_object_get_int(v);
-    if (json_object_object_get_ex(o,"expires_in",&v)) expires=json_object_get_int(v);
-    if (!dc||!uc||!uri) { json_object_put(o);curl_easy_cleanup(c);return -1; }
+    if (json_object_object_get_ex(o,"interval",&v) && json_object_is_type(v, json_type_int)) interval=json_object_get_int(v);
+    if (json_object_object_get_ex(o,"expires_in",&v) && json_object_is_type(v, json_type_int)) expires=json_object_get_int(v);
+    if (!dc || !uc || !uri || interval < 1 || interval > 60 || expires < 60 || expires > 3600 ||
+        strncmp(uri, "https://", 8) != 0 || strlen(uri) >= 512 || strlen(uc) >= 64 || strlen(dc) >= 2048) {
+        json_object_put(o); curl_easy_cleanup(c);
+        set_error(error, ecap, "Microsoft retornou dados inválidos para o login por código.");
+        return -1;
+    }
+    for (const unsigned char *p = (const unsigned char *)uri; *p; ++p)
+        if (*p < 0x20 || *p > 0x7e) {
+            json_object_put(o); curl_easy_cleanup(c);
+            set_error(error, ecap, "Microsoft retornou um endereço de verificação inválido.");
+            return -1;
+        }
+    for (const unsigned char *p = (const unsigned char *)uc; *p; ++p)
+        if (*p < 0x21 || *p > 0x7e) {
+            json_object_put(o); curl_easy_cleanup(c);
+            set_error(error, ecap, "Microsoft retornou um código de verificação inválido.");
+            return -1;
+        }
+    for (const unsigned char *p = (const unsigned char *)dc; *p; ++p)
+        if (*p < 0x21 || *p > 0x7e) {
+            json_object_put(o); curl_easy_cleanup(c);
+            set_error(error, ecap, "Microsoft retornou um código de dispositivo inválido.");
+            return -1;
+        }
     char device[2048]; (void)snprintf(device,sizeof(device),"%s",dc); json_object_put(o);
     fprintf(stderr,"Abra %s e informe o código %s\nAguardando autorização (limite %d segundos)...\n",uri,uc,expires);
     char *clientid=form(c,a->oauth_client_id), *dev=form(c,device);
@@ -519,10 +571,12 @@ static int device_code(const Account *a, const char *client_secret, char *access
         if (!h && result.data && token_response(result.data,access,cap,refresh,rcap)==0) {rc=0;clear_http(&result);break;}
         struct json_object *err=result.data?json_tokener_parse(result.data):NULL; const char *ename=err?jstr(err,"error"):NULL;
         if (ename && strcmp(ename,"authorization_pending")!=0 && strcmp(ename,"slow_down")!=0) {
-            (void)snprintf(error, ecap, "Microsoft OAuth recusou a autorização (%s).", ename);
+            char safe_code[96] = {0};
+            oauth_error_code(result.data, safe_code, sizeof(safe_code));
+            (void)snprintf(error, ecap, "Microsoft OAuth recusou a autorização (%s).", safe_code);
             json_object_put(err);clear_http(&result);break;
         }
-        if (ename && strcmp(ename,"slow_down")==0) interval += 5;
+        if (ename && strcmp(ename,"slow_down")==0 && interval <= 55) interval += 5;
         if (err) json_object_put(err);
         clear_http(&result);
     }

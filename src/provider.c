@@ -57,16 +57,83 @@ static int equal_ascii_case(const char *left, const char *right)
     return *left == '\0' && *right == '\0';
 }
 
+static int ascii_alnum(unsigned char ch)
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9');
+}
+
+int provider_valid_email(const char *email)
+{
+    if (email == NULL) return 0;
+    size_t length = strlen(email);
+    const char *at = strchr(email, '@');
+    if (length < 5 || length > 254 || at == NULL || at == email ||
+        strchr(at + 1, '@') != NULL || (size_t)(at - email) > 64) return 0;
+
+    size_t local_length = (size_t)(at - email);
+    if (email[0] == '.' || email[local_length - 1] == '.' || strstr(email, "..") != NULL)
+        return 0;
+    for (size_t i = 0; i < local_length; ++i) {
+        unsigned char ch = (unsigned char)email[i];
+        if (!ascii_alnum(ch) && ch != '.' && !strchr("!#$%&'*+-/=?^_`{|}~", (int)ch)) return 0;
+    }
+
+    const char *domain = at + 1;
+    size_t domain_length = strlen(domain);
+    if (domain_length == 0 || domain_length > 253 || domain[0] == '.' ||
+        domain[domain_length - 1] == '.' || strchr(domain, '.') == NULL) return 0;
+    size_t label_length = 0;
+    for (size_t i = 0; i <= domain_length; ++i) {
+        unsigned char ch = (unsigned char)domain[i];
+        if (ch == '.' || ch == '\0') {
+            if (label_length == 0 || label_length > 63 || domain[i - label_length] == '-' ||
+                domain[i - 1] == '-') return 0;
+            label_length = 0;
+        } else {
+            if (!ascii_alnum(ch) && ch != '-') return 0;
+            label_length++;
+        }
+    }
+    return 1;
+}
+
+int provider_valid_host(const char *host)
+{
+    if (host == NULL) return 0;
+    size_t length = strlen(host);
+    if (length == 0 || length > 253 || host[0] == '.' || host[length - 1] == '.') return 0;
+    size_t label_length = 0;
+    for (size_t i = 0; i <= length; ++i) {
+        unsigned char ch = (unsigned char)host[i];
+        if (ch == '.' || ch == '\0') {
+            if (label_length == 0 || label_length > 63 || host[i - label_length] == '-' ||
+                host[i - 1] == '-') return 0;
+            label_length = 0;
+        } else {
+            if (!ascii_alnum(ch) && ch != '-') return 0;
+            label_length++;
+        }
+    }
+    return 1;
+}
+
 int provider_detect(const char *email, ProviderProfile *profile)
 {
     const char *at;
     const char *cursor;
     size_t index;
-    if (email == NULL || profile == NULL || (at = strchr(email, '@')) == NULL || at == email || at[1] == '\0' ||
-        strchr(at + 1, '@') != NULL) return -1;
+    if (profile == NULL) return -1;
+    memset(profile, 0, sizeof(*profile));
+    profile->provider = MAIL_PROVIDER_CUSTOM;
+    profile->name = provider_name(profile->provider);
+    profile->imap_security = MAIL_SECURITY_IMPLICIT_TLS;
+    profile->smtp_security = MAIL_SECURITY_IMPLICIT_TLS;
+    profile->imap_username_rule = MAIL_USERNAME_EMAIL;
+    profile->smtp_username_rule = MAIL_USERNAME_EMAIL;
+    if (!provider_valid_email(email) || (at = strchr(email, '@')) == NULL) return -1;
     for (cursor = email; *cursor != '\0'; cursor++)
         if (isspace((unsigned char)*cursor) || (unsigned char)*cursor < 0x21) return -1;
-    memset(profile, 0, sizeof(*profile));
     for (index = 0; index < sizeof(domains) / sizeof(domains[0]); index++) {
         if (equal_ascii_case(at + 1, domains[index].domain)) {
             profile->provider = domains[index].provider;

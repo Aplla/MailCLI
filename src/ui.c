@@ -1315,7 +1315,7 @@ static void account_form(sqlite3 *db, int *account_count)
     }
     if (prompt_value(5, _("E-mail"), NULL, email, sizeof(email)) != 0) {
         mvprintw(11, 2, _("Cadastro cancelado."));
-    } else if (strchr(email, '@') == NULL || strpbrk(email, " \t\r\n") != NULL) {
+    } else if (!provider_valid_email(email)) {
         mvprintw(11, 2, _("Endereço de e-mail inválido."));
     } else {
         for (size_t i = 0; i < registered_account_count; ++i) {
@@ -1328,6 +1328,13 @@ static void account_form(sqlite3 *db, int *account_count)
             }
         }
         detected = provider_detect(email, &profile);
+        if (detected < 0) {
+            mvprintw(11, 2, _("Endereço de e-mail inválido."));
+            mvprintw(15, 2, _("Pressione qualquer tecla para voltar."));
+            refresh();
+            (void)getch();
+            return;
+        }
         mvprintw(3, 2, _("Provedor: %s"), profile.name);
         if (detected == 0 && profile.provider == MAIL_PROVIDER_PROTON_UNSUPPORTED) {
             draw_clipped(5, 2, _(profile.login_note), COLS - 4);

@@ -530,7 +530,8 @@ static int account_command(int argc, char **argv)
             account.email = argv[2]; account.display_name = argv[2];
             account.imap_host = argv[3]; account.smtp_host = argv[5];
             if (parse_port(argv[4], &account.imap_port) != 0 || parse_port(argv[6], &account.smtp_port) != 0 ||
-                strchr(account.email, '@') == NULL || account.imap_host[0] == '\0' || account.smtp_host[0] == '\0') {
+                !provider_valid_email(account.email) || !provider_valid_host(account.imap_host) ||
+                !provider_valid_host(account.smtp_host)) {
                 fprintf(stderr, "Dados inválidos. Portas devem estar entre 1 e 65535.\n");
             } else {
                 if (provider_detect(account.email, &profile) == 1) {
@@ -990,15 +991,24 @@ static void cli_session_close(CliSession *session)
     memset(session, 0, sizeof(*session));
 }
 
-static int parse_uid(const char *text, unsigned long *uid)
+static int parse_unsigned_decimal(const char *text, unsigned long minimum,
+                                  unsigned long maximum, unsigned long *value)
 {
     char *end = NULL;
-    unsigned long value;
-    if (text == NULL || text[0] == '\0') return -1;
-    value = strtoul(text, &end, 10);
-    if (end == text || *end != '\0' || value == 0 || value > UINT32_MAX) return -1;
-    *uid = value;
+    unsigned long parsed;
+    if (text == NULL || text[0] == '\0' || value == NULL) return -1;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
+        if (*p < '0' || *p > '9') return -1;
+    errno = 0;
+    parsed = strtoul(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || parsed < minimum || parsed > maximum) return -1;
+    *value = parsed;
     return 0;
+}
+
+static int parse_uid(const char *text, unsigned long *uid)
+{
+    return parse_unsigned_decimal(text, 1, UINT32_MAX, uid);
 }
 
 static int fetch_mailbox(CliSession *session, const char *mailbox, const char *query,
@@ -1300,8 +1310,8 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
     for (int i = remote_search ? 4 : 3; i < argc; ++i) {
         if (strcmp(argv[i], "--folder") == 0 && i + 1 < argc) mailbox = argv[++i];
         else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
-            char *end = NULL; unsigned long parsed = strtoul(argv[++i], &end, 10);
-            if (end == argv[i] || *end || parsed == 0 || parsed > MAILCLI_INBOX_LIMIT) goto bad_args;
+            unsigned long parsed;
+            if (parse_unsigned_decimal(argv[++i], 1, MAILCLI_INBOX_LIMIT, &parsed) != 0) goto bad_args;
             limit = (size_t)parsed;
         } else if (strcmp(argv[i], "--category") == 0 && i + 1 < argc) {
             if (parse_category(argv[++i], &category) != 0) goto bad_args;
@@ -1885,9 +1895,8 @@ static int cli_watch_command(int argc, char **argv)
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--once") == 0) once = 1;
         else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
-            char *end = NULL;
-            unsigned long parsed = strtoul(argv[++i], &end, 10);
-            if (end == argv[i] || *end || parsed < 5 || parsed > 3600) return 2;
+            unsigned long parsed;
+            if (parse_unsigned_decimal(argv[++i], 5, 3600, &parsed) != 0) return 2;
             interval = (unsigned)parsed;
         } else return 2;
     }
@@ -1953,9 +1962,8 @@ static int cli_threads_command(int argc, char **argv)
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--folder") == 0 && i + 1 < argc) mailbox = argv[++i];
         else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
-            char *end = NULL;
-            unsigned long n = strtoul(argv[++i], &end, 10);
-            if (end == argv[i] || *end || n == 0 || n > MAILCLI_INBOX_LIMIT) return 2;
+            unsigned long n;
+            if (parse_unsigned_decimal(argv[++i], 1, MAILCLI_INBOX_LIMIT, &n) != 0) return 2;
             limit = (size_t)n;
         } else return 2;
     }
@@ -2167,6 +2175,8 @@ static int cli_config_export(const char *path)
     struct json_object *accounts = json_object_new_array();
     unsigned char salt[16], nonce[12], key[32];
     unsigned char *cipher = NULL, *plain = NULL;
+    const char *serialized = NULL;
+    size_t serialized_length = 0;
     size_t allocation_size = 0;
     int result = 1;
     if (root == NULL || accounts == NULL || open_feature_db(&db) != 0) goto export_done;
@@ -2206,8 +2216,10 @@ static int cli_config_export(const char *path)
         print_error_message(_("A senha do backup deve ter pelo menos 12 caracteres."));
         goto export_done;
     }
-    const char *plain_text = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
-    size_t plain_length = strlen(plain_text);
+    serialized = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+    if (serialized == NULL) goto export_done;
+    serialized_length = strlen(serialized);
+    size_t plain_length = serialized_length;
     if (plain_length > MAILCLI_BACKUP_LIMIT || RAND_bytes(salt, sizeof(salt)) != 1 ||
         RAND_bytes(nonce, sizeof(nonce)) != 1 ||
         PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, sizeof(salt), 310000,
@@ -2216,7 +2228,7 @@ static int cli_config_export(const char *path)
     plain = malloc(plain_length + 16);
     if (cipher == NULL || plain == NULL) goto export_done;
     allocation_size = plain_length + 16;
-    memcpy(plain, plain_text, plain_length);
+    memcpy(plain, serialized, plain_length);
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int out_length = 0, final_length = 0;
     unsigned char tag[16];
@@ -2237,6 +2249,7 @@ static int cli_config_export(const char *path)
     result = 0;
 export_done:
     if (db) sqlite3_close(db);
+    if (serialized != NULL) OPENSSL_cleanse((char *)serialized, serialized_length);
     if (root) { wipe_json_credentials(root); json_object_put(root); }
     if (accounts) json_object_put(accounts);
     if (cipher) { OPENSSL_cleanse(cipher, allocation_size); free(cipher); }

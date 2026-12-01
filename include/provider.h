@@ -43,6 +43,8 @@ typedef struct {
 } ProviderProfile;
 
 int provider_detect(const char *email, ProviderProfile *profile);
+int provider_valid_email(const char *email);
+int provider_valid_host(const char *host);
 const char *provider_name(MailProvider provider);
 int provider_default_username(MailProvider provider, const char *email, int smtp,
                               char *buffer, size_t buffer_size);

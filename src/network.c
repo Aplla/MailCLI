@@ -35,12 +35,7 @@ static int ensure_curl_global(void)
 
 static int valid_host(const char *host)
 {
-    const unsigned char *p = (const unsigned char *)host;
-    if (p == NULL || *p == '\0') return 0;
-    for (; *p != '\0'; p++) {
-        if (!isalnum(*p) && *p != '.' && *p != '-') return 0;
-    }
-    return 1;
+    return provider_valid_host(host);
 }
 
 static size_t discard_response(char *data, size_t size, size_t count, void *context)
@@ -1806,20 +1801,7 @@ static size_t read_upload(char *destination, size_t size, size_t count, void *co
 
 static int valid_mailbox_address(const char *address)
 {
-    unsigned ats = 0;
-    int previous_dot = 0;
-    if (address == NULL || strlen(address) < 5 || strlen(address) > 254) return 0;
-    for (const unsigned char *p = (const unsigned char *)address; *p; ++p) {
-        if (*p == '@') { ats++; previous_dot = 0; }
-        else if (*p == '.') {
-            if (p == (const unsigned char *)address || p[1] == '\0' || previous_dot) return 0;
-            previous_dot = 1;
-        } else {
-            previous_dot = 0;
-            if (!isalnum(*p) && !strchr("!#$%&'*+-/=?^_`{|}~", *p)) return 0;
-        }
-    }
-    return ats == 1 && strchr(address, '.') != NULL && strchr(address, '@')[1] != '\0';
+    return provider_valid_email(address);
 }
 
 static int valid_message_id(const char *message_id)
@@ -1937,7 +1919,10 @@ int network_smtp_send_full(const Account *account, const char *username, const c
         if (error && error_size) (void)snprintf(error, error_size, "Endereço SMTP muito longo.");
         return -1;
     }
-    message_capacity = strlen(account->email) + strlen(recipient) + strlen(subject) + strlen(body) +
+    /* Every LF in the plain-text body is expanded to CRLF below.  Reserve
+       the worst case so the MIME body is never silently truncated. */
+    message_capacity = strlen(account->email) + strlen(recipient) + strlen(subject) +
+        2 * strlen(body) +
         (in_reply_to ? 2 * strlen(in_reply_to) : 0) + 2048;
     if (attachment_length > 0) {
         size_t encoded = ((attachment_length + 2) / 3) * 4;
@@ -1982,14 +1967,16 @@ int network_smtp_send_full(const Account *account, const char *username, const c
     }
     if (header_length < 0 || (size_t)header_length >= message_capacity) goto cleanup;
     message_length = (size_t)header_length;
-    for (size_t i = 0; body[i] && message_length + 2 < message_capacity; ++i) {
+    for (size_t i = 0; body[i]; ++i) {
         if (body[i] == '\r') continue;
-        if (body[i] == '\n') message[message_length++] = '\r';
-        message[message_length++] = body[i];
+        if (body[i] == '\n' && append_message(message, message_capacity,
+                &message_length, "\r", 1) != 0) goto cleanup;
+        if (append_message(message, message_capacity, &message_length, body + i, 1) != 0)
+            goto cleanup;
     }
     if (message_length < 2 || message[message_length - 2] != '\r' || message[message_length - 1] != '\n') {
-        message[message_length++] = '\r';
-        message[message_length++] = '\n';
+        if (append_message(message, message_capacity, &message_length, "\r\n", 2) != 0)
+            goto cleanup;
     }
     if (has_attachment) {
         char attachment_headers[768];
