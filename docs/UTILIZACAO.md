@@ -16,6 +16,10 @@ make
 
 `mailcli --help` mostra os comandos e `mailcli COMANDO --help` mostra as opções de cada operação. O CLI reutiliza as contas e credenciais protegidas que já foram configuradas para a TUI; na primeira utilização, solicita a senha ou conclui o OAuth no terminal/navegador.
 
+Em terminais UTF-8, as listas, detalhes e confirmações dos comandos usam molduras Unicode, como em `mailcli accounts`. `MAILCLI_UI=plain` seleciona a saída simples; `MAILCLI_UI=unicode` força as molduras.
+
+`mailcli inbox EMAIL` mostra Principal por padrão. Use `-m` para Principal, `-s` para Social, `-o` para Promoções, `-u` para Atualizações ou `-f` para Fóruns. A categoria Compras continua disponível com `--category compras`.
+
 ```sh
 mailcli folders pessoa@gmail.com
 mailcli contacts pessoa@gmail.com
