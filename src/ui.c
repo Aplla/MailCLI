@@ -2,6 +2,7 @@
 #include "storage.h"
 #include "network.h"
 #include "oauth.h"
+#include "i18n.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -386,19 +387,19 @@ static void draw_screen(int rows, int cols, int account_count)
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(0, 0, ' ', cols);
     mvaddstr(0, 2, " MailCLI ");
-    if (cols > 45) mvprintw(0, cols - 22, "%d conta(s) ", account_count);
+    if (cols > 45) mvprintw(0, cols - 22, _("%d conta(s) "), account_count);
     attrset(COLOR_PAIR(UI_PAIR_BASE));
 
     if (rows < 8 || cols < 40) {
         attrset(COLOR_PAIR(UI_PAIR_WARNING) | A_BOLD);
-        mvaddstr(rows / 2, 1, "Aumente o terminal (mínimo 40x8). Q sai.");
+        mvaddstr(rows / 2, 1, _("Aumente o terminal (mínimo 40x8). Q sai."));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     } else {
         if (show_sidebar) {
             attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
             mvvline(1, sidebar, ACS_VLINE, rows - 3);
             attrset(COLOR_PAIR(UI_PAIR_MUTED) | A_BOLD);
-            mvaddstr(1, 2, "CORREIO");
+            mvaddstr(1, 2, _("CORREIO"));
             attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
             mvhline(2, 2, ACS_HLINE, sidebar - 5);
             attrset(COLOR_PAIR(UI_PAIR_SIDEBAR));
@@ -408,7 +409,7 @@ static void draw_screen(int rows, int cols, int account_count)
                     ? COLOR_PAIR(UI_PAIR_SELECTED) | A_BOLD : COLOR_PAIR(UI_PAIR_SIDEBAR));
                 mvhline(nav_row, 1, ' ', sidebar - 2);
                 mvaddstr(nav_row, 2, sidebar_icons[nav]);
-                draw_clipped(nav_row, 5, sidebar_names[nav], sidebar - 8);
+                draw_clipped(nav_row, 5, _(sidebar_names[nav]), sidebar - 8);
             }
             int detail_row = NAV_COUNT + 4;
             if (detail_row < rows - 3) {
@@ -416,9 +417,9 @@ static void draw_screen(int rows, int cols, int account_count)
                 mvhline(detail_row, 2, ACS_HLINE, sidebar - 5);
                 attrset(COLOR_PAIR(UI_PAIR_MUTED));
                 if (detail_row + 2 < rows - 2)
-                    mvprintw(detail_row + 2, 2, "Contas: %d", account_count);
+                    mvprintw(detail_row + 2, 2, _("Contas: %d"), account_count);
                 if (detail_row + 3 < rows - 2)
-                    mvaddstr(detail_row + 3, 2, "A: adicionar");
+                    mvaddstr(detail_row + 3, 2, _("A: adicionar"));
             }
             attrset(COLOR_PAIR(UI_PAIR_BASE));
         }
@@ -432,17 +433,17 @@ static void draw_screen(int rows, int cols, int account_count)
         attrset(COLOR_PAIR(UI_PAIR_MUTED));
         if (inbox_loaded) {
             if (inbox_message_count > 0)
-                mvprintw(3, content_x, "%s · %zu de %zu mensagens · %zu de %zu",
-                    inbox_is_cache ? "Cópia local" : "Atualizada agora",
+                mvprintw(3, content_x, _("%s · %zu de %zu mensagens · %zu de %zu"),
+                    inbox_is_cache ? _("Cópia local") : _("Atualizada agora"),
                     inbox_visible_count, inbox_message_count,
                     inbox_visible_count ? inbox_selected + 1 : 0, inbox_visible_count);
             else
-                mvaddstr(3, content_x, inbox_is_cache ? "Cópia local" : "Atualizada agora");
+                mvaddstr(3, content_x, inbox_is_cache ? _("Cópia local") : _("Atualizada agora"));
         }
-        else mvaddstr(3, content_x, "Use L para entrar e atualizar.");
+        else mvaddstr(3, content_x, _("Use L para entrar e atualizar."));
         if (inbox_search[0] != '\0') {
             attrset(COLOR_PAIR(UI_PAIR_WARNING) | A_BOLD);
-            mvaddstr(3, content_x + 48, inbox_remote_search ? "Busca no servidor:" : "Filtro local:");
+            mvaddstr(3, content_x + 48, inbox_remote_search ? _("Busca no servidor:") : _("Filtro local:"));
             attrset(COLOR_PAIR(UI_PAIR_WARNING));
             draw_clipped(3, content_x + 68, inbox_search, content_width - 68);
         }
@@ -451,7 +452,7 @@ static void draw_screen(int rows, int cols, int account_count)
             char tab[96];
             (void)snprintf(tab, sizeof(tab), category == (int)inbox_category
                 ? "[%d %s %zu] " : " %d %s %zu  ", category + 1,
-                category_names[category], inbox_category_counts[category]);
+                _(category_names[category]), inbox_category_counts[category]);
             int tab_width = utf8_columns(tab);
             if (tab_column + tab_width > cols - 2) break;
             attrset(category == (int)inbox_category
@@ -469,9 +470,9 @@ static void draw_screen(int rows, int cols, int account_count)
             attrset(COLOR_PAIR(UI_PAIR_MUTED));
             mvaddstr(6, content_x, inbox_loaded
                 ? (inbox_search[0] || inbox_unread_only || inbox_starred_only
-                    ? "Nenhuma mensagem corresponde aos filtros."
-                    : (inbox_message_count ? "Nenhuma mensagem nesta categoria." : "Nenhuma mensagem nesta caixa."))
-                : "As mensagens aparecerão aqui após a sincronização.");
+                    ? _("Nenhuma mensagem corresponde aos filtros.")
+                    : (inbox_message_count ? _("Nenhuma mensagem nesta categoria.") : _("Nenhuma mensagem nesta caixa.")))
+                : _("As mensagens aparecerão aqui após a sincronização."));
             attrset(COLOR_PAIR(UI_PAIR_BASE));
         } else {
             int max_items = rows - 9;
@@ -484,8 +485,8 @@ static void draw_screen(int rows, int cols, int account_count)
             int subject_x = content_x + 3 + sender_width + 3;
             int subject_width = cols - subject_x - 2;
             attrset(COLOR_PAIR(UI_PAIR_MUTED) | A_BOLD);
-            mvaddstr(5, content_x + 3, "REMETENTE");
-            if (subject_width > 9) mvaddstr(5, subject_x, "ASSUNTO");
+            mvaddstr(5, content_x + 3, _("REMETENTE"));
+            if (subject_width > 9) mvaddstr(5, subject_x, _("ASSUNTO"));
             attrset(COLOR_PAIR(UI_PAIR_BASE));
             for (size_t offset = 0; offset < displayed; ++offset) {
                 size_t i = inbox_scroll + offset;
@@ -508,7 +509,7 @@ static void draw_screen(int rows, int cols, int account_count)
                 attrset((i == inbox_selected ? COLOR_PAIR(UI_PAIR_SELECTED) : COLOR_PAIR(UI_PAIR_BASE)) |
                     (!message->is_read ? A_BOLD : A_NORMAL));
                 draw_clipped(row, content_x + 2,
-                    message->from[0] ? message->from : "(remetente desconhecido)",
+                    message->from[0] ? message->from : _("(remetente desconhecido)"),
                     sender_width);
                 attrset(i == inbox_selected ? COLOR_PAIR(UI_PAIR_SELECTED)
                     : COLOR_PAIR(UI_PAIR_DIVIDER));
@@ -516,7 +517,7 @@ static void draw_screen(int rows, int cols, int account_count)
                 attrset((i == inbox_selected ? COLOR_PAIR(UI_PAIR_SELECTED) : COLOR_PAIR(UI_PAIR_BASE)) |
                     (!message->is_read ? A_BOLD : A_NORMAL));
                 draw_clipped(row, subject_x,
-                    message->subject[0] ? message->subject : "(sem assunto)",
+                    message->subject[0] ? message->subject : _("(sem assunto)"),
                     subject_width);
             }
         }
@@ -532,16 +533,16 @@ static void draw_screen(int rows, int cols, int account_count)
         else if (cols >= 88) {
             char footer[256];
             (void)snprintf(footer, sizeof(footer),
-                "Clique abre · ↑/↓ mover · 1-6 categorias · / local · G servidor · U%s não lidas · V%s sinais · R lida · * marca · D exclui · E arquiva · F pastas · L atualiza · C escreve · S troca · Q sai",
+                _("Clique abre · ↑/↓ mover · 1-6 categorias · / local · G servidor · U%s não lidas · V%s sinais · R lida · * marca · D exclui · E arquiva · F pastas · L atualiza · C escreve · S troca · Q sai"),
                 inbox_unread_only ? "*" : "", inbox_starred_only ? "*" : "");
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
             draw_clipped(rows - 1, 1, footer, cols - 2);
         } else if (cols >= 60) {
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
-            mvaddstr(rows - 1, 1, "1-6 categorias / local G remoto U/V filtros R lida * marca D exclui E arquiva F pastas L atualiza Q sai");
+            mvaddstr(rows - 1, 1, _("1-6 categorias / local G remoto U/V filtros R lida * marca D exclui E arquiva F pastas L atualiza Q sai"));
         } else {
             attrset(COLOR_PAIR(UI_PAIR_HEADER));
-            mvaddstr(rows - 1, 1, "1-6 categorias / busca U/V filtros L atualiza C escreve Q sai");
+            mvaddstr(rows - 1, 1, _("1-6 categorias / busca U/V filtros L atualiza C escreve Q sai"));
         }
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     }
@@ -589,15 +590,15 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     erase();
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(0, 0, ' ', COLS);
-    mvaddstr(0, 2, " MailCLI · Mensagem ");
+    mvaddstr(0, 2, _(" MailCLI · Mensagem "));
     attrset(COLOR_PAIR(UI_PAIR_MUTED) | A_BOLD);
-    mvaddstr(3, 2, "De:"); draw_clipped(3, 6, message->from, COLS - 8);
-    mvaddstr(4, 2, "Assunto:"); draw_clipped(4, 11, message->subject, COLS - 13);
-    if (message->date[0]) { mvaddstr(5, 2, "Data:"); draw_clipped(5, 8, message->date, COLS - 10); }
+    mvaddstr(3, 2, _("De:")); draw_clipped(3, 6, message->from, COLS - 8);
+    mvaddstr(4, 2, _("Assunto:")); draw_clipped(4, 11, message->subject, COLS - 13);
+    if (message->date[0]) { mvaddstr(5, 2, _("Data:")); draw_clipped(5, 8, message->date, COLS - 10); }
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     if (body_fetch_failed) {
         attrset(COLOR_PAIR(UI_PAIR_WARNING));
-        mvaddstr(first_body_row - 1, 2, "Não foi possível carregar o texto atualizado desta mensagem.");
+        mvaddstr(first_body_row - 1, 2, _("Não foi possível carregar o texto atualizado desta mensagem."));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     }
     size_t body_total = draw_message_body(body, first_body_row, body_scroll);
@@ -622,7 +623,7 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(LINES - 1, 0, ' ', COLS);
     attrset(COLOR_PAIR(UI_PAIR_HEADER));
-    mvaddstr(LINES - 1, 1, "Esc voltar  ↑/↓ ou roda rolar  PgUp/PgDn página  R responder  F encaminhar  A anexos");
+    mvaddstr(LINES - 1, 1, _("Esc voltar  ↑/↓ ou roda rolar  PgUp/PgDn página  R responder  F encaminhar  A anexos"));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     refresh();
     return body_total;
@@ -734,7 +735,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             if (message_reply_address(message->from, recipient, sizeof(recipient)) == 0) {
                 (void)snprintf(subject, sizeof(subject), "%s%s",
                     strncasecmp(message->subject, "Re:", 3) == 0 ? "" : "Re: ", message->subject);
-                int used = snprintf(body, sizeof(body), "Em %s, %s escreveu:\n",
+                int used = snprintf(body, sizeof(body), _("Em %s, %s escreveu:\n"),
                     message->date, message->from);
                 size_t length = used > 0 && (size_t)used < sizeof(body) ? (size_t)used : 0;
                 const char *source = display_body;
@@ -759,7 +760,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             (void)snprintf(subject, sizeof(subject), "%s%s",
                 strncasecmp(message->subject, "Fwd:", 4) == 0 ? "" : "Fwd: ", message->subject);
             (void)snprintf(body, sizeof(body),
-                "---------- Mensagem encaminhada ----------\nDe: %s\nData: %s\nAssunto: %s\n\n%s",
+                _("---------- Mensagem encaminhada ----------\nDe: %s\nData: %s\nAssunto: %s\n\n%s"),
                 message->from, message->date, message->subject, display_body);
             compose_message(db, &session->account, session->smtp_username,
                 session->secret, session->oauth2, "", subject, body, NULL);
@@ -775,18 +776,18 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             if (home && snprintf(directory, sizeof(directory), "%s/Downloads", home) >= (int)sizeof(directory))
                 directory[0] = '\0';
             int selected = prompt_value_at(LINES - 3, 2,
-                "Salvar anexos em (pasta existente)", NULL, directory[0] ? directory : NULL,
+                _("Salvar anexos em (pasta existente)"), NULL, directory[0] ? directory : NULL,
                 directory, sizeof(directory));
             if (selected == 0 && session_refresh_token(db, session) == 0 &&
                 network_imap_download_attachments(&session->account, session->imap_username,
                     session->secret, session->oauth2, inbox_mailbox, message->uid,
                     directory, saved_names, 16, &saved_count, attachment_error, sizeof(attachment_error)) == 0) {
-                (void)snprintf(inbox_notice, sizeof(inbox_notice), "%zu anexo(s) salvo(s) em %.64s", saved_count, directory);
+                (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu anexo(s) salvo(s) em %.64s"), saved_count, directory);
                 inbox_notice_until = time(NULL) + 12;
                 draw_notice(LINES - 2, inbox_notice);
             } else {
-                draw_notice(LINES - 2, selected == -2 ? "Download cancelado." :
-                    (attachment_error[0] ? attachment_error : "Não foi possível baixar os anexos."));
+                draw_notice(LINES - 2, selected == -2 ? _("Download cancelado.") :
+                    (attachment_error[0] ? attachment_error : _("Não foi possível baixar os anexos.")));
             }
             refresh(); (void)getch();
             free(loaded_body);
@@ -820,18 +821,18 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
     erase();
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(0, 0, ' ', COLS);
-    mvprintw(0, 2, " MailCLI · Escrever e-mail ");
+    mvprintw(0, 2, _(" MailCLI · Escrever e-mail "));
     attrset(COLOR_PAIR(UI_PAIR_MUTED));
     if (recent_contact_count > 0)
-        draw_clipped(2, 2, "Destinatários recentes disponíveis com Tab no campo Para.", COLS - 4);
+        draw_clipped(2, 2, _("Destinatários recentes disponíveis com Tab no campo Para."), COLS - 4);
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(LINES - 2, 0, ' ', COLS);
     attrset(COLOR_PAIR(UI_PAIR_HEADER));
-    mvaddstr(LINES - 2, 2, "Esc cancela a composição e volta à caixa de entrada.");
+    mvaddstr(LINES - 2, 2, _("Esc cancela a composição e volta à caixa de entrada."));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     if (LINES < 14 || COLS < 60) {
-        mvprintw(5, 2, "Aumente o terminal para pelo menos 60x14.");
-        mvprintw(LINES - 1, 2, "Pressione qualquer tecla para voltar.");
+        mvprintw(5, 2, _("Aumente o terminal para pelo menos 60x14."));
+        mvprintw(LINES - 1, 2, _("Pressione qualquer tecla para voltar."));
         refresh(); (void)getch(); return;
     }
     int draft_found = storage_draft_load(db, account->email,
@@ -839,8 +840,8 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
         saved_body, sizeof(saved_body), saved_reply_id, sizeof(saved_reply_id),
         saved_attachment_path, sizeof(saved_attachment_path)) == 0;
     if (draft_found && (saved_recipient[0] || saved_subject[0] || saved_body[0] || saved_attachment_path[0])) {
-        mvaddstr(3, 2, "Rascunho salvo encontrado.");
-        mvaddstr(4, 2, "Enter recupera · D descarta · Esc volta");
+        mvaddstr(3, 2, _("Rascunho salvo encontrado."));
+        mvaddstr(4, 2, _("Enter recupera · D descarta · Esc volta"));
         refresh();
         int key = getch();
         if (key == 27) return;
@@ -858,7 +859,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
     prompt_contact_next = 0;
     memcpy(prompt_contact_choices, recent_contacts, sizeof(prompt_contact_choices));
     int recipient_result = prompt_value_at(3, 2,
-        recent_contact_count ? "Para (Tab completa contato)" : "Para (um endereço)", NULL,
+        recent_contact_count ? _("Para (Tab completa contato)") : _("Para (um endereço)"), NULL,
         recipient[0] ? recipient : NULL, recipient, sizeof(recipient));
     prompt_contact_count = 0;
     secure_clear(prompt_contact_choices, sizeof(prompt_contact_choices));
@@ -869,7 +870,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
         return;
     }
     int subject_result = recipient_result == 0
-        ? prompt_value_at(4, 2, "Assunto", NULL, subject[0] ? subject : NULL,
+        ? prompt_value_at(4, 2, _("Assunto"), NULL, subject[0] ? subject : NULL,
                           subject, sizeof(subject)) : 1;
     if (subject_result == -2) {
         (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
@@ -880,11 +881,11 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
     if (recipient_result != 0 || subject_result != 0) {
         if (recipient[0] || subject[0] || body[0])
             (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
-        mvprintw(6, 2, "Composição cancelada.");
-        mvprintw(LINES - 1, 2, "Pressione qualquer tecla para voltar.");
+        mvprintw(6, 2, _("Composição cancelada."));
+        mvprintw(LINES - 1, 2, _("Pressione qualquer tecla para voltar."));
         refresh(); (void)getch(); return;
     }
-    int attachment_result = prompt_value_at(5, 2, "Anexo (caminho do arquivo; Enter ignora)", NULL,
+    int attachment_result = prompt_value_at(5, 2, _("Anexo (caminho do arquivo; Enter ignora)"), NULL,
         attachment_path[0] ? attachment_path : NULL, attachment_path, sizeof(attachment_path));
     if (attachment_result == -2) {
         (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
@@ -898,7 +899,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
     (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
     int body_row = 7;
     if (body[0]) {
-        mvaddstr(6, 2, "Rascunho recuperado; novas linhas serão acrescentadas.");
+        mvaddstr(6, 2, _("Rascunho recuperado; novas linhas serão acrescentadas."));
         const char *saved_line = body;
         while (*saved_line && body_row < LINES - 4) {
             const char *end = strchr(saved_line, '\n');
@@ -910,7 +911,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
             saved_line = end ? end + 1 : saved_line + length;
         }
         if (body_row < LINES - 4) body_row++;
-    } else mvaddstr(6, 2, "Texto: uma linha por vez; linha vazia envia. (máx. 8 KiB)");
+    } else mvaddstr(6, 2, _("Texto: uma linha por vez; linha vazia envia. (máx. 8 KiB)"));
     body_length = strlen(body);
     for (int row = body_row; row < LINES - 3 && body_length + sizeof(line) < sizeof(body); ++row) {
         line[0] = '\0';
@@ -943,17 +944,17 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
         secure_clear(subject, sizeof(subject));
         return;
     } else if (body_length == 0 && attachment_path[0] == '\0') {
-        mvprintw(LINES - 2, 2, "Mensagem vazia; envio cancelado.");
+        mvprintw(LINES - 2, 2, _("Mensagem vazia; envio cancelado."));
     } else if (network_smtp_send_full(account, username, secret, oauth2,
                 recipient, subject, body, reply_id, attachment_path, error, sizeof(error)) == 0) {
         (void)storage_contact_save(db, account->email, recipient);
         (void)storage_draft_delete(db, account->email);
-        mvprintw(LINES - 2, 2, "E-mail enviado para %.*s.", COLS - 25, recipient);
+        mvprintw(LINES - 2, 2, _("E-mail enviado para %.*s."), COLS - 25, recipient);
     } else {
         (void)storage_draft_save(db, account->email, recipient, subject, body, reply_id, attachment_path);
         draw_notice(LINES - 2, smtp_error_summary(error));
     }
-    mvprintw(LINES - 1, 1, "Pressione qualquer tecla para voltar.");
+    mvprintw(LINES - 1, 1, _("Pressione qualquer tecla para voltar."));
     refresh(); (void)getch();
     volatile char *wipe = body;
     size_t wipe_length = sizeof(body);
@@ -976,8 +977,8 @@ static int prompt_value_at(int row, int column, const char *label, const char *s
     move(row, column);
     clrtoeol();
     attrset(COLOR_PAIR(UI_PAIR_ACCENT) | A_BOLD);
-    if (suggestion != NULL && suggestion[0] != '\0') printw("%s [%s] (tecla Enter aceita): ", label, suggestion);
-    else printw("%s: ", label);
+    if (suggestion != NULL && suggestion[0] != '\0') printw(_("%s [%s] (tecla Enter aceita): "), _(label), suggestion);
+    else printw(_("%s: "), _(label));
     int input_column = getcurx(stdscr);
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     input_limit = capacity < sizeof(entered) ? capacity : sizeof(entered);
@@ -1107,58 +1108,58 @@ static void account_form(sqlite3 *db, int *account_count)
 
     erase();
     attron(A_BOLD);
-    mvprintw(1, 2, "Cadastrar conta de e-mail");
+    mvprintw(1, 2, _("Cadastrar conta de e-mail"));
     attroff(A_BOLD);
-    draw_clipped(3, 2, "Digite o e-mail; mailcli tentará reconhecer o provedor.", COLS - 4);
+    draw_clipped(3, 2, _("Digite o e-mail; mailcli tentará reconhecer o provedor."), COLS - 4);
     if (LINES < 17 || COLS < 60) {
-        mvprintw(5, 2, "Aumente o terminal para pelo menos 60x17 e tente novamente.");
-        mvprintw(LINES - 1, 2, "Pressione qualquer tecla para voltar.");
+        mvprintw(5, 2, _("Aumente o terminal para pelo menos 60x17 e tente novamente."));
+        mvprintw(LINES - 1, 2, _("Pressione qualquer tecla para voltar."));
         refresh();
         (void)getch();
         return;
     }
-    if (prompt_value(5, "E-mail", NULL, email, sizeof(email)) != 0) {
-        mvprintw(11, 2, "Cadastro cancelado.");
+    if (prompt_value(5, _("E-mail"), NULL, email, sizeof(email)) != 0) {
+        mvprintw(11, 2, _("Cadastro cancelado."));
     } else if (strchr(email, '@') == NULL || strpbrk(email, " \t\r\n") != NULL) {
-        mvprintw(11, 2, "Endereço de e-mail inválido.");
+        mvprintw(11, 2, _("Endereço de e-mail inválido."));
     } else {
         for (size_t i = 0; i < registered_account_count; ++i) {
             if (strcasecmp(email, registered_accounts[i]) == 0) {
-                mvprintw(11, 2, "Esta conta já está cadastrada. Selecione-a na tela inicial.");
-                mvprintw(15, 2, "Pressione qualquer tecla para voltar.");
+                mvprintw(11, 2, _("Esta conta já está cadastrada. Selecione-a na tela inicial."));
+                mvprintw(15, 2, _("Pressione qualquer tecla para voltar."));
                 refresh();
                 (void)getch();
                 return;
             }
         }
         detected = provider_detect(email, &profile);
-        mvprintw(3, 2, "Provedor: %s", profile.name);
+        mvprintw(3, 2, _("Provedor: %s"), profile.name);
         if (detected == 0 && profile.provider == MAIL_PROVIDER_PROTON_UNSUPPORTED) {
-            draw_clipped(5, 2, profile.login_note, COLS - 4);
-            mvprintw(7, 2, "mailcli não configura a ponte Proton nem acesso OAuth por IMAP.");
-            mvprintw(9, 2, "Pressione qualquer tecla para voltar.");
+            draw_clipped(5, 2, _(profile.login_note), COLS - 4);
+            mvprintw(7, 2, _("mailcli não configura a ponte Proton nem acesso OAuth por IMAP."));
+            mvprintw(9, 2, _("Pressione qualquer tecla para voltar."));
             refresh();
             (void)getch();
             return;
         }
         if (detected > 0) {
-            draw_clipped(4, 2, profile.login_note, COLS - 4);
+            draw_clipped(4, 2, _(profile.login_note), COLS - 4);
         } else {
-            draw_clipped(4, 2, "Servidores não reconhecidos; informe os dados do provedor.", COLS - 4);
+            draw_clipped(4, 2, _("Servidores não reconhecidos; informe os dados do provedor."), COLS - 4);
         }
         if (profile.imap_port > 0) (void)snprintf(imap_port_default, sizeof(imap_port_default), "%d", profile.imap_port);
         if (profile.smtp_port > 0) (void)snprintf(smtp_port_default, sizeof(smtp_port_default), "%d", profile.smtp_port);
         imap_security = profile.imap_security == MAIL_SECURITY_IMPLICIT_TLS ? MAIL_SECURITY_IMPLICIT_TLS : MAIL_SECURITY_STARTTLS;
         smtp_security = profile.smtp_security == MAIL_SECURITY_IMPLICIT_TLS ? MAIL_SECURITY_IMPLICIT_TLS : MAIL_SECURITY_STARTTLS;
-        if (prompt_value(6, "Servidor IMAP", profile.imap_host, imap_host, sizeof(imap_host)) != 0 ||
-            prompt_value(7, "Porta IMAP", imap_port_default[0] != '\0' ? imap_port_default : NULL, imap_port_text, sizeof(imap_port_text)) != 0 ||
-            prompt_value(8, "Servidor SMTP", profile.smtp_host, smtp_host, sizeof(smtp_host)) != 0 ||
-            prompt_value(9, "Porta SMTP", smtp_port_default[0] != '\0' ? smtp_port_default : NULL, smtp_port_text, sizeof(smtp_port_text)) != 0 ||
-            prompt_security(10, "IMAP TLS (1 implícito, 2 STARTTLS)", imap_security, &imap_security) != 0 ||
-            prompt_security(11, "SMTP TLS (1 implícito, 2 STARTTLS)", smtp_security, &smtp_security) != 0) {
-            mvprintw(11, 2, "Cadastro cancelado.");
+        if (prompt_value(6, _("Servidor IMAP"), profile.imap_host, imap_host, sizeof(imap_host)) != 0 ||
+            prompt_value(7, _("Porta IMAP"), imap_port_default[0] != '\0' ? imap_port_default : NULL, imap_port_text, sizeof(imap_port_text)) != 0 ||
+            prompt_value(8, _("Servidor SMTP"), profile.smtp_host, smtp_host, sizeof(smtp_host)) != 0 ||
+            prompt_value(9, _("Porta SMTP"), smtp_port_default[0] != '\0' ? smtp_port_default : NULL, smtp_port_text, sizeof(smtp_port_text)) != 0 ||
+            prompt_security(10, _("IMAP TLS (1 implícito, 2 STARTTLS)"), imap_security, &imap_security) != 0 ||
+            prompt_security(11, _("SMTP TLS (1 implícito, 2 STARTTLS)"), smtp_security, &smtp_security) != 0) {
+            mvprintw(11, 2, _("Cadastro cancelado."));
         } else if (parse_port(imap_port_text, &imap_port) != 0 || parse_port(smtp_port_text, &smtp_port) != 0) {
-        mvprintw(11, 2, "Dados inválidos. Confira o endereço e as portas (1 a 65535).");
+        mvprintw(11, 2, _("Dados inválidos. Confira o endereço e as portas (1 a 65535)."));
         } else {
             account.email = email;
             account.display_name = email;
@@ -1174,13 +1175,13 @@ static void account_form(sqlite3 *db, int *account_count)
             result = storage_account_add(db, &account);
             if (result == 0) {
                 (*account_count)++;
-                draw_clipped(13, 2, "Conta cadastrada sem senha. No primeiro acesso, use a credencial do provedor ou OAuth.", COLS - 4);
+                draw_clipped(13, 2, _("Conta cadastrada sem senha. No primeiro acesso, use a credencial do provedor ou OAuth."), COLS - 4);
             } else {
-                mvprintw(13, 2, "Não foi possível cadastrar. Talvez este e-mail já esteja registrado.");
+                mvprintw(13, 2, _("Não foi possível cadastrar. Talvez este e-mail já esteja registrado."));
             }
         }
     }
-    mvprintw(15, 2, "Pressione qualquer tecla para voltar.");
+    mvprintw(15, 2, _("Pressione qualquer tecla para voltar."));
     refresh();
     (void)getch();
 }
@@ -1203,22 +1204,22 @@ static void draw_login_screen(int rows, int cols)
     mvhline(0, 0, ' ', cols);
     mvaddstr(0, 2, " MailCLI ");
     attrset(COLOR_PAIR(UI_PAIR_ACCENT) | A_BOLD);
-    mvaddstr(2, 2, "Entrar no correio");
+    mvaddstr(2, 2, _("Entrar no correio"));
     attrset(COLOR_PAIR(UI_PAIR_MUTED));
-    draw_clipped(3, 2, "A conta não cria uma senha local. No primeiro acesso, informe a credencial do provedor.", cols - 4);
+    draw_clipped(3, 2, _("A conta não cria uma senha local. No primeiro acesso, informe a credencial do provedor."), cols - 4);
     if (rows < 12 || cols < 50) {
-        draw_clipped(rows / 2, 2, "Aumente o terminal para pelo menos 50 por 12.", cols - 4);
-        draw_clipped(rows - 1, 1, "Q sair", cols - 2);
+        draw_clipped(rows / 2, 2, _("Aumente o terminal para pelo menos 50 por 12."), cols - 4);
+        draw_clipped(rows - 1, 1, _("Q sair"), cols - 2);
         refresh();
         return;
     }
     attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
     mvhline(4, 1, ACS_HLINE, cols - 2);
     attrset(COLOR_PAIR(UI_PAIR_MUTED) | A_BOLD);
-    mvaddstr(5, 2, "CONTAS CADASTRADAS");
+    mvaddstr(5, 2, _("CONTAS CADASTRADAS"));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     if (registered_account_count == 0) {
-        draw_clipped(7, 2, "Nenhuma conta cadastrada. Pressione A para adicionar uma.", cols - 4);
+        draw_clipped(7, 2, _("Nenhuma conta cadastrada. Pressione A para adicionar uma."), cols - 4);
     } else {
         size_t visible = rows > 10 ? (size_t)(rows - 10) : 1;
         if (account_selected < account_scroll) account_scroll = account_selected;
@@ -1246,7 +1247,7 @@ static void draw_login_screen(int rows, int cols)
             draw_clipped(row, 5, registered_accounts[index], cols - 8 - state_width);
             if (state_width > 0 && registered_account_state[index] > 0)
                 mvaddstr(row, cols - state_width - 2,
-                    registered_account_state[index] == 2 ? "OAuth pronto" : "Senha protegida");
+                    registered_account_state[index] == 2 ? _("OAuth pronto") : _("Senha protegida"));
             attrset(index == account_selected ? COLOR_PAIR(UI_PAIR_SELECTED) | A_BOLD
                 : COLOR_PAIR(UI_PAIR_BASE));
         }
@@ -1255,9 +1256,9 @@ static void draw_login_screen(int rows, int cols)
     mvhline(rows - 2, 0, ACS_HLINE, cols);
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     if (cols >= 72)
-        mvaddstr(rows - 1, 1, "↑/↓ escolher  Enter entrar  A cadastrar conta  Q sair");
+        mvaddstr(rows - 1, 1, _("↑/↓ escolher  Enter entrar  A cadastrar conta  Q sair"));
     else
-        mvaddstr(rows - 1, 1, "↑↓ escolher  Enter entrar  A conta  Q sair");
+        mvaddstr(rows - 1, 1, _("↑↓ escolher  Enter entrar  A conta  Q sair"));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     refresh();
 }
@@ -1296,7 +1297,7 @@ static int session_refresh_token(sqlite3 *db, MailSession *session)
     if (session->oauth_access_valid_until > time(NULL)) return 0;
     if (oauth_authorize(db, &session->account, session->secret,
                         sizeof(session->secret), error, sizeof(error)) != 0) {
-        draw_notice(10, "A autorização expirou. Entre novamente para renovar o acesso.");
+        draw_notice(10, _("A autorização expirou. Entre novamente para renovar o acesso."));
         return -1;
     }
     session->oauth_access_valid_until = time(NULL) + 50 * 60;
@@ -1314,21 +1315,21 @@ static const char *oauth_failure_message(MailProvider provider, const char *erro
 {
     if (provider == MAIL_PROVIDER_OUTLOOK && error != NULL &&
         (strstr(error, "invalid_client") != NULL || strstr(error, "unauthorized_client") != NULL))
-        return "Microsoft recusou o aplicativo. Confira o identificador, habilite o fluxo de cliente público e permita contas pessoais.";
+        return _("Microsoft recusou o aplicativo. Confira o identificador, habilite o fluxo de cliente público e permita contas pessoais.");
     if (error != NULL && strstr(error, "redirect_uri_mismatch") != NULL)
-        return "O endereço de retorno não confere. Registre um aplicativo OAuth para computador no Google.";
+        return _("O endereço de retorno não confere. Registre um aplicativo OAuth para computador no Google.");
     if (error != NULL && (strstr(error, "invalid_scope") != NULL ||
                           strstr(error, "insufficient_scope") != NULL))
-        return "Faltam permissões de correio no aplicativo OAuth. Confira os acessos IMAP e SMTP.";
+        return _("Faltam permissões de correio no aplicativo OAuth. Confira os acessos IMAP e SMTP.");
     if (error != NULL && strstr(error, "invalid_grant") != NULL)
-        return "O código ou token expirou ou já foi usado. Inicie uma nova autorização.";
+        return _("O código ou token expirou ou já foi usado. Inicie uma nova autorização.");
     if (error != NULL && strstr(error, "invalid_client") != NULL)
-        return "O provedor recusou o identificador ou segredo. Confira se pertencem ao mesmo aplicativo.";
+        return _("O provedor recusou o identificador ou segredo. Confira se pertencem ao mesmo aplicativo.");
     if (provider == MAIL_PROVIDER_YANDEX)
-        return "Yandex recusou a autorização. Confira o segredo e as permissões mail:imap_full e mail:smtp.";
+        return _("Yandex recusou a autorização. Confira o segredo e as permissões mail:imap_full e mail:smtp.");
     if (provider == MAIL_PROVIDER_OUTLOOK)
-        return "Microsoft recusou a autorização. Confira o identificador e as permissões da conta pessoal.";
-    return "Não foi possível autorizar. Confira o identificador, o segredo e as permissões do aplicativo.";
+        return _("Microsoft recusou a autorização. Confira o identificador e as permissões da conta pessoal.");
+    return _("Não foi possível autorizar. Confira o identificador, o segredo e as permissões do aplicativo.");
 }
 
 static void *inbox_sync_worker(void *context)
@@ -1351,7 +1352,7 @@ static void update_inbox(sqlite3 *db, MailSession *session)
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
     if (inbox_sync_task.active) {
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "A sincronização desta pasta já está em andamento.");
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("A sincronização desta pasta já está em andamento."));
         inbox_notice_until = time(NULL) + 4;
         return;
     }
@@ -1383,55 +1384,55 @@ static void update_inbox(sqlite3 *db, MailSession *session)
         secure_clear(inbox_sync_task.session.secret, sizeof(inbox_sync_task.session.secret));
         secure_clear(inbox_sync_task.cached_messages, sizeof(inbox_sync_task.cached_messages));
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "Não foi possível iniciar a sincronização.");
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Não foi possível iniciar a sincronização."));
         inbox_notice_until = time(NULL) + 8;
         return;
     }
     (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "Atualizando %.78s em segundo plano…", inbox_mailbox);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Atualizando %.78s em segundo plano…"), inbox_mailbox);
     inbox_notice_until = time(NULL) + 6;
 }
 
 static const char *sync_error_summary(const char *error)
 {
-    if (error == NULL || error[0] == '\0') return "servidor IMAP não concluiu a consulta";
+    if (error == NULL || error[0] == '\0') return _("servidor IMAP não concluiu a consulta");
     if (strstr(error, "Could not resolve") || strstr(error, "Couldn't resolve"))
-        return "não foi possível localizar o servidor IMAP";
+        return _("não foi possível localizar o servidor IMAP");
     if (strstr(error, "Failed to connect") || strstr(error, "Couldn't connect"))
-        return "não foi possível conectar ao servidor IMAP";
+        return _("não foi possível conectar ao servidor IMAP");
     if (strstr(error, "timed out") || strstr(error, "Timeout") || strstr(error, "timeout"))
-        return "tempo limite de conexão excedido";
+        return _("tempo limite de conexão excedido");
     if (strstr(error, "certificate") || strstr(error, "SSL") || strstr(error, "TLS"))
-        return "falha ao validar a conexão TLS do servidor";
-    if (strstr(error, "UIDVALIDITY")) return "servidor não retornou a identificação da pasta";
-    if (strstr(error, "IMAP STATUS")) return "servidor recusou a consulta de estado da pasta";
-    if (strstr(error, "IMAP SEARCH")) return "servidor recusou a busca de mensagens";
-    if (strstr(error, "UID")) return "servidor recusou o download de uma mensagem";
+        return _("falha ao validar a conexão TLS do servidor");
+    if (strstr(error, "UIDVALIDITY")) return _("servidor não retornou a identificação da pasta");
+    if (strstr(error, "IMAP STATUS")) return _("servidor recusou a consulta de estado da pasta");
+    if (strstr(error, "IMAP SEARCH")) return _("servidor recusou a busca de mensagens");
+    if (strstr(error, "UID")) return _("servidor recusou o download de uma mensagem");
     if (strstr(error, "Configuração") || strstr(error, "Pasta IMAP")) return error;
-    return "erro de rede ou de resposta do servidor IMAP";
+    return _("erro de rede ou de resposta do servidor IMAP");
 }
 
 static const char *smtp_error_summary(const char *error)
 {
-    if (error == NULL || error[0] == '\0') return "Falha no envio SMTP; confira a conta e a conexão.";
+    if (error == NULL || error[0] == '\0') return _("Falha no envio SMTP; confira a conta e a conexão.");
     if (strstr(error, "Could not resolve") || strstr(error, "Couldn't resolve"))
-        return "Não foi possível localizar o servidor SMTP.";
+        return _("Não foi possível localizar o servidor SMTP.");
     if (strstr(error, "Failed to connect") || strstr(error, "Couldn't connect"))
-        return "Não foi possível conectar ao servidor SMTP.";
+        return _("Não foi possível conectar ao servidor SMTP.");
     if (strstr(error, "timed out") || strstr(error, "Timeout") || strstr(error, "timeout"))
-        return "O servidor SMTP excedeu o tempo de resposta.";
+        return _("O servidor SMTP excedeu o tempo de resposta.");
     if (strstr(error, "certificate") || strstr(error, "SSL") || strstr(error, "TLS"))
-        return "Falha ao validar a conexão segura com o servidor SMTP.";
+        return _("Falha ao validar a conexão segura com o servidor SMTP.");
     if (strstr(error, "535") || strstr(error, "Authentication") || strstr(error, "Login denied"))
-        return "O servidor SMTP recusou a autenticação. Confira a senha ou a autorização OAuth.";
+        return _("O servidor SMTP recusou a autenticação. Confira a senha ou a autorização OAuth.");
     if (strstr(error, "550") || strstr(error, "553") || strstr(error, "RCPT failed"))
-        return "O servidor SMTP recusou o destinatário ou a autorização para enviar.";
+        return _("O servidor SMTP recusou o destinatário ou a autorização para enviar.");
     if (strstr(error, "MAIL FROM") || strstr(error, "envelope sender"))
-        return "O servidor SMTP recusou o endereço remetente configurado na conta.";
+        return _("O servidor SMTP recusou o endereço remetente configurado na conta.");
     if (strstr(error, "DATA") || strstr(error, "554"))
-        return "O servidor SMTP recusou o conteúdo da mensagem.";
+        return _("O servidor SMTP recusou o conteúdo da mensagem.");
     if (strstr(error, "Destinatário, assunto") || strstr(error, "inválido")) return error;
-    return "O servidor SMTP recusou o envio. Confira a conta e as permissões de envio.";
+    return _("O servidor SMTP recusou o envio. Confira a conta e as permissões de envio.");
 }
 
 static void poll_inbox_sync(sqlite3 *db, MailSession *session)
@@ -1484,17 +1485,17 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
         rebuild_inbox_view();
         if (storage_messages_save_recent_mailbox(db, session->email, inbox_mailbox,
                 inbox_uidvalidity, inbox_messages, inbox_message_count) != 0) {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), "Atualizada, mas não foi possível salvar a cópia local.");
+            (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Atualizada, mas não foi possível salvar a cópia local."));
             inbox_notice_until = time(NULL) + 10;
         } else if (result.error[0] != '\0') {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), "Caixa atualizada parcialmente; mensagens sem resposta ficaram na cópia local.");
+            (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Caixa atualizada parcialmente; mensagens sem resposta ficaram na cópia local."));
             inbox_notice_until = time(NULL) + 10;
         } else if (newly_seen > 0) {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), "%zu nova(s) mensagem(ns) em %.64s", newly_seen, inbox_mailbox);
+            (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu nova(s) mensagem(ns) em %.64s"), newly_seen, inbox_mailbox);
             inbox_notice_until = time(NULL) + 12;
         }
     } else if (!discard_result && same_session) {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "Falha ao atualizar: %.82s", sync_error_summary(result.error));
+            (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Falha ao atualizar: %.82s"), sync_error_summary(result.error));
         inbox_notice_until = time(NULL) + 10;
     }
     secure_clear(&result, sizeof(result));
@@ -1519,7 +1520,7 @@ static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessa
     unsigned long uid = message->uid;
     if (network_imap_message_action_mailbox(&session->account, session->imap_username,
             session->secret, session->oauth2, inbox_mailbox, uid, action, error, sizeof(error)) != 0) {
-        draw_notice(10, "Não foi possível alterar a mensagem no servidor.");
+        draw_notice(10, _("Não foi possível alterar a mensagem no servidor."));
         refresh(); (void)getch();
         return;
     }
@@ -1539,7 +1540,7 @@ static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessa
     if (!inbox_remote_search && inbox_uidvalidity != 0 &&
         storage_messages_save_recent_mailbox(db, session->email, inbox_mailbox,
             inbox_uidvalidity, inbox_messages, inbox_message_count) != 0) {
-        draw_notice(10, "A mensagem mudou no servidor, mas a cópia local não foi atualizada.");
+        draw_notice(10, _("A mensagem mudou no servidor, mas a cópia local não foi atualizada."));
         refresh(); (void)getch();
     }
 }
@@ -1562,14 +1563,14 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
             session->imap_host, sizeof(session->imap_host), session->smtp_host,
             sizeof(session->smtp_host), session->ca_file, sizeof(session->ca_file),
             session->oauth_client_id, sizeof(session->oauth_client_id)) != 0) {
-        draw_notice(10, "Não foi possível carregar os dados desta conta.");
+        draw_notice(10, _("Não foi possível carregar os dados desta conta."));
         refresh(); (void)getch(); return -1;
     }
     if (provider_default_username(account->provider, session->email, 0,
             session->imap_username, sizeof(session->imap_username)) != 0 ||
         provider_default_username(account->provider, session->email, 1,
             session->smtp_username, sizeof(session->smtp_username)) != 0) {
-        draw_notice(10, "Não foi possível determinar o nome de usuário desta conta.");
+        draw_notice(10, _("Não foi possível determinar o nome de usuário desta conta."));
         refresh(); (void)getch(); return -1;
     }
     (void)oauth_login_mode_load(session->email, mode, sizeof(mode));
@@ -1580,13 +1581,13 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
     } else if (strcmp(mode, "password") != 0 && saved_password != 0 &&
                session->oauth_client_id[0] != '\0') {
         char choice[8] = {0};
-        mvaddstr(8, 2, "1 senha do e-mail (salvar)  2 OAuth");
-        mvaddstr(9, 2, "Escolha (1/2): "); refresh(); echo();
+        mvaddstr(8, 2, _("1 senha do e-mail (salvar)  2 OAuth"));
+        mvaddstr(9, 2, _("Escolha (1/2): ")); refresh(); echo();
         int choice_result = getnstr(choice, (int)sizeof(choice) - 1);
         noecho();
         if (choice_result == ERR || (strcmp(choice, "1") != 0 && strcmp(choice, "2") != 0)) {
             secure_clear(password, sizeof(password));
-            draw_notice(10, "Entrada cancelada."); refresh(); (void)getch(); return -1;
+            draw_notice(10, _("Entrada cancelada.")); refresh(); (void)getch(); return -1;
         }
         use_oauth = strcmp(choice, "2") == 0;
     }
@@ -1596,7 +1597,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
         if (session->oauth_client_id[0] == '\0') {
             secure_clear(access, sizeof(access));
             secure_clear(client_secret, sizeof(client_secret));
-            draw_notice(10, "Configure primeiro o identificador do aplicativo OAuth.");
+            draw_notice(10, _("Configure primeiro o identificador do aplicativo OAuth."));
             refresh(); (void)getch(); return -1;
         }
         if (account->provider != MAIL_PROVIDER_OUTLOOK &&
@@ -1604,18 +1605,18 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
              (account->provider == MAIL_PROVIDER_YANDEX && !oauth_has_client_secret(session->email)))) {
             int secret_result = prompt_secret(8,
                 account->provider == MAIL_PROVIDER_YANDEX
-                    ? "Segredo do aplicativo OAuth (obrigatório para Yandex): "
-                    : "Segredo do aplicativo OAuth (Enter se o aplicativo for público): ",
+                    ? _("Segredo do aplicativo OAuth (obrigatório para Yandex): ")
+                    : _("Segredo do aplicativo OAuth (Enter se o aplicativo for público): "),
                 client_secret, sizeof(client_secret));
             if (secret_result < 0 ||
                 (account->provider == MAIL_PROVIDER_YANDEX && secret_result != 0)) {
                 secure_clear(password, sizeof(password));
                 secure_clear(client_secret, sizeof(client_secret));
-                draw_notice(10, "Informe o segredo do aplicativo OAuth para continuar.");
+                draw_notice(10, _("Informe o segredo do aplicativo OAuth para continuar."));
                 refresh(); (void)getch(); return -1;
             }
         }
-        draw_notice(10, "Aguardando a autorização OAuth no navegador...");
+        draw_notice(10, _("Aguardando a autorização OAuth no navegador..."));
         refresh();
         int oauth_result = client_secret[0]
             ? oauth_authorize_with_client_secret(db, account, client_secret,
@@ -1623,7 +1624,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
             : oauth_authorize(db, account, access, sizeof(access), error, sizeof(error));
         if (oauth_result != 0 && account->provider != MAIL_PROVIDER_OUTLOOK && client_secret[0] == '\0' &&
             !oauth_has_client_secret(session->email) && oauth_secret_may_be_required(error)) {
-            int secret_result = prompt_secret(8, "O provedor pode exigir o segredo do aplicativo OAuth: ",
+            int secret_result = prompt_secret(8, _("O provedor pode exigir o segredo do aplicativo OAuth: "),
                                               client_secret, sizeof(client_secret));
             if (secret_result == 0) {
                 error[0] = '\0';
@@ -1640,7 +1641,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
         }
         if (error[0] != '\0')
             (void)snprintf(oauth_storage_warning, sizeof(oauth_storage_warning),
-                "O cofre não guardou uma credencial; a sessão vale até sair. %s", error);
+                _("O cofre não guardou uma credencial; a sessão vale até sair. %s"), error);
         session->oauth2 = 1;
         (void)snprintf(session->secret, sizeof(session->secret), "%s", access);
         session->oauth_access_valid_until = time(NULL) + 50 * 60;
@@ -1661,9 +1662,9 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
             }
         }
         if (session->secret[0] == '\0') {
-            if (prompt_secret(8, "Senha do provedor: ", password, sizeof(password)) != 0) {
+            if (prompt_secret(8, _("Senha do provedor: "), password, sizeof(password)) != 0) {
                 secure_clear(password, sizeof(password));
-                draw_notice(10, "Entrada cancelada."); refresh(); (void)getch(); return -1;
+                draw_notice(10, _("Entrada cancelada.")); refresh(); (void)getch(); return -1;
             }
             (void)snprintf(session->secret, sizeof(session->secret), "%s", password);
             if (authenticate_imap(session, session->secret) != 0) {
@@ -1671,11 +1672,11 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
                 secure_clear(access, sizeof(access));
                 secure_clear(client_secret, sizeof(client_secret));
                 session->secret[0] = '\0';
-                draw_notice(10, "A senha foi recusada. Confira e tente novamente.");
+                draw_notice(10, _("A senha foi recusada. Confira e tente novamente."));
                 refresh(); (void)getch(); return -1;
             }
             if (oauth_password_store(session->email, session->secret) != 0) {
-                draw_notice(10, "Acesso confirmado. O cofre não está disponível; a senha não foi salva.");
+                draw_notice(10, _("Acesso confirmado. O cofre não está disponível; a senha não foi salva."));
                 refresh(); (void)getch();
             } else {
                 (void)oauth_login_mode_store(session->email, "password");
@@ -1736,7 +1737,7 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
     if (network_imap_list_mailboxes(&session->account, session->imap_username,
             session->secret, session->oauth2, mailboxes, 64, &count,
             error, sizeof(error)) != 0) {
-        draw_notice(LINES - 3, "Não foi possível listar as pastas da conta.");
+        draw_notice(LINES - 3, _("Não foi possível listar as pastas da conta."));
         refresh(); (void)getch(); return;
     }
     known_mailbox_count = count < 128 ? count : 128;
@@ -1749,7 +1750,7 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
         int rows, cols;
         getmaxyx(stdscr, rows, cols);
         erase();
-        mvaddstr(1, 2, "ESC fecha · ↑/↓ escolhe · Enter abre a pasta");
+        mvaddstr(1, 2, _("ESC fecha · ↑/↓ escolhe · Enter abre a pasta"));
         size_t visible = rows > 5 ? (size_t)(rows - 5) : 1;
         if (selected < scroll) scroll = selected;
         if (selected >= scroll + visible) scroll = selected - visible + 1;
@@ -1830,19 +1831,19 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     size_t count = 0;
     char error[256] = {0};
     if (results == NULL) {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "Memória insuficiente para a busca remota.");
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Memória insuficiente para a busca remota."));
         inbox_notice_until = time(NULL) + 5;
         return;
     }
     if (inbox_search[0] == '\0') {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "Digite um termo com / antes de buscar no servidor.");
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Digite um termo com / antes de buscar no servidor."));
         inbox_notice_until = time(NULL) + 4;
         free(results);
         return;
     }
     if (session_refresh_token(db, session) != 0) { free(results); return; }
     stop_inbox_sync();
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "Buscando mensagens no servidor…");
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Buscando mensagens no servidor…"));
     inbox_notice_until = time(NULL) + 30;
     draw_screen(LINES, COLS, (int)registered_account_count);
     draw_notice(LINES - 2, inbox_notice);
@@ -1850,7 +1851,7 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     if (network_imap_search_mailbox(&session->account, session->imap_username,
             session->secret, session->oauth2, inbox_mailbox, inbox_search,
             results, MAILCLI_INBOX_LIMIT, &count, error, sizeof(error)) != 0) {
-        draw_notice(LINES - 2, error[0] ? error : "A busca remota não foi concluída.");
+        draw_notice(LINES - 2, error[0] ? error : _("A busca remota não foi concluída."));
         refresh();
         free(results);
         return;
@@ -1863,7 +1864,7 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     inbox_is_cache = 0;
     inbox_selected = inbox_scroll = 0;
     rebuild_inbox_view();
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%zu resultado(s) encontrados no servidor.", count);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu resultado(s) encontrados no servidor."), count);
     inbox_notice_until = time(NULL) + 5;
 }
 
@@ -1949,7 +1950,7 @@ static void activate_sidebar_item(sqlite3 *db, MailSession *session, int nav)
             session->secret, session->oauth2, NULL, NULL, NULL, NULL);
         return;
     }
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "Use F para carregar pastas; ‘%.30s’ não está disponível.", sidebar_names[nav]);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Use F para carregar pastas; ‘%.30s’ não está disponível."), _(sidebar_names[nav]));
     inbox_notice_until = time(NULL) + 5;
 }
 
@@ -1989,7 +1990,7 @@ static int handle_mouse_event(MailSession *session, sqlite3 *db, int rows, int c
         for (int category = MAIL_CATEGORY_PRIMARY; category <= MAIL_CATEGORY_PURCHASES; ++category) {
             char tab[96];
             (void)snprintf(tab, sizeof(tab), category == (int)inbox_category
-                ? "[%d %s %zu] " : " %d %s %zu  ", category + 1, category_names[category], inbox_category_counts[category]);
+                ? "[%d %s %zu] " : " %d %s %zu  ", category + 1, _(category_names[category]), inbox_category_counts[category]);
             int width = utf8_columns(tab);
             if (column + width > cols - 2) break;
             if (event.x >= column && event.x < column + width) {
@@ -2141,7 +2142,7 @@ int ui_run(void)
             int column = COLS >= 100 ? COLS / 4 + 2 : 2;
             (void)snprintf(query, sizeof(query), "%s", inbox_search);
             int search_result = prompt_value_at(8, column,
-                "Buscar remetente, assunto ou texto (vazio remove filtro)", NULL,
+                _("Buscar remetente, assunto ou texto (vazio remove filtro)"), NULL,
                 NULL, query, sizeof(query));
             if (search_result != -2) {
                 if (search_result == 1) query[0] = '\0';
@@ -2167,7 +2168,7 @@ int ui_run(void)
             show_message(db, &session,
                 &inbox_messages[inbox_visible_messages[inbox_selected]]);
         } else if (key == KEY_F(1)) {
-            draw_notice(LINES - 1, "Clique seleciona · duplo clique abre · ↑/↓ mover · 1-6 categorias · / buscar local · G busca no servidor · U não lidas · V sinalizadas · F pastas · L atualizar · Q sair");
+            draw_notice(LINES - 1, _("Clique seleciona · duplo clique abre · ↑/↓ mover · 1-6 categorias · / buscar local · G busca no servidor · U não lidas · V sinalizadas · F pastas · L atualizar · Q sair"));
             refresh();
             (void)getch();
         }

@@ -27,6 +27,8 @@ O cliente sincroniza, lista, abre, pesquisa e organiza mensagens por IMAP; envia
 
 O modo CLI também permite listar pastas e mensagens, filtrar por categoria e estado, pesquisar no servidor, ler mensagens completas, alterar sinalização/leitura, baixar anexos, enviar, responder, encaminhar e consultar ou salvar rascunhos. A ajuda fica em `mailcli --help` e `mailcli COMANDO --help`.
 
+A interface começa em inglês. Para mudar o idioma, use `mailcli -l pt_BR` para português ou `mailcli -l es_ES` para espanhol; `mailcli -l en_US` restaura o inglês. A escolha é salva na configuração do usuário e vale para o CLI e a TUI. Esta versão é a 1.1.
+
 ## Contribuição
 
 Contribuições são bem-vindas. Antes de propor alterações, consulte `docs/` para decisões e escopo. Inclua descrição clara das mudanças e testes executados; não envie credenciais, mensagens ou bancos de dados pessoais.

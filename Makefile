@@ -7,7 +7,7 @@ LDFLAGS ?=
 LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlite3 libcurl json-c libsecret-1 openssl)
 LDLIBS += -pthread
 TARGET := build/mailcli
-SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c
+SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 TEST_TARGET := build/test_storage
 PREFIX ?= $(HOME)/.local
