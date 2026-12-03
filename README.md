@@ -2,60 +2,62 @@
 
 # MailCLI
 
-### E-mail no terminal, com linha de comando e interface interativa
+### Email in your terminal, with a command line and an interactive interface
 
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
-![IMAP](https://img.shields.io/badge/recebimento-IMAP-246BCE)
-![SMTP](https://img.shields.io/badge/envio-SMTP-0B7285)
-![Versão](https://img.shields.io/badge/versão-1.3-2F9E44)
+![IMAP](https://img.shields.io/badge/incoming-IMAP-246BCE)
+![SMTP](https://img.shields.io/badge/outgoing-SMTP-0B7285)
+![Version](https://img.shields.io/badge/version-1.3-2F9E44)
 
-[Começar](#começar) · [Recursos](#recursos) · [Comandos](#comandos-principais) · [TUI](#interface-interativa) · [Segurança](#segurança-e-privacidade) · [Documentação](#documentação)
+[English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
+
+[Getting started](#getting-started) · [Features](#features) · [Commands](#key-commands) · [TUI](#interactive-interface) · [Security](#security-and-privacy) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-## Sobre o projeto
+## About
 
-MailCLI é um cliente de e-mail para Linux, escrito em C17. Ele oferece uma interface de terminal interativa (TUI) e comandos para consultar, organizar e enviar mensagens. O executável instalado chama-se `mailcli`.
+MailCLI is an email client for Linux, written in C17. It provides an interactive terminal interface (TUI) and commands to read, organize, and send messages. The installed executable is named `mailcli`.
 
-O programa se conecta a servidores IMAP e SMTP, mantém um cache local para leitura e sincronização e pode usar senha do provedor ou OAuth, conforme a conta. A interface e as mensagens do programa estão disponíveis em inglês, português e espanhol. O inglês é o idioma inicial.
+The program connects to IMAP and SMTP servers, keeps a local cache for reading and synchronization, and supports provider passwords or OAuth, depending on the account. The interface and program messages are available in English, Portuguese, and Spanish. English is the default language.
 
-## Recursos
+## Features
 
-| Área | Recursos |
+| Area | Features |
 | --- | --- |
-| Contas | Várias contas, configuração de servidores, teste de conexão e autenticação OAuth. |
-| Caixa de entrada | Categorias Principal, Social, Promoções, Atualizações, Fóruns e Compras; filtros por remetente, assunto, data, leitura e sinalização. |
-| Mensagens | Leitura, busca local e remota, respostas, encaminhamento, sinalização, arquivamento e exclusão. |
-| Envio | Mensagens SMTP, anexos, rascunhos, assinaturas, modelos e agendamento. |
-| Organização | Pastas IMAP, contatos recentes, conversas, adiamento e operações em lote. |
-| Exportação | Listas em CSV/JSON, mensagens EML e backup cifrado de configurações e contas. |
-| Interface | TUI com teclado e mouse, múltiplas contas, atualização em segundo plano e atalhos configuráveis. |
-| Idiomas | Inglês (`en_US`), português (`pt_BR`) e espanhol (`es_ES`), no CLI e na TUI. |
+| Accounts | Multiple accounts, server settings, connection checks, and OAuth authentication. |
+| Inbox | Primary, Social, Promotions, Updates, Forums, and Purchases categories; filters by sender, subject, date, read status, and flag. |
+| Messages | Read, search locally and remotely, reply, forward, flag, archive, and delete messages. |
+| Sending | SMTP messages, attachments, drafts, signatures, templates, and scheduled sends. |
+| Organization | IMAP folders, recent contacts, conversations, snoozing, and batch operations. |
+| Export | CSV/JSON lists, EML messages, and encrypted backups of settings and accounts. |
+| Interface | Keyboard and mouse support, multiple accounts, background refresh, and configurable shortcuts. |
+| Languages | English (`en_US`), Portuguese (`pt_BR`), and Spanish (`es_ES`) in the CLI and TUI. |
 
-O MailCLI 1.3 inclui validação mais rigorosa de entradas, proteção do banco local e melhorias no tratamento de credenciais, OAuth e transferências SMTP. Consulte [provedores e limites](docs/PROVEDORES.md) para ver a compatibilidade de autenticação. Proton Mail via Bridge e OAuth de Yahoo/AOL e Zoho não estão integrados.
+MailCLI 1.3 adds stricter input validation, local database protections, and improvements to credential handling, OAuth, and SMTP transfers. See [providers and limitations](docs/PROVEDORES.md) for authentication compatibility. Proton Mail via Bridge and OAuth for Yahoo/AOL and Zoho are not integrated.
 
-## Estrutura
+## Project layout
 
 ```text
 MailCLI/
-├── include/             # Interfaces dos módulos C
-├── src/                 # CLI, TUI, armazenamento, rede e OAuth
-├── tests/unit/          # Testes unitários
-├── docs/                # Guias, arquitetura e análises
-├── Makefile             # Compilação, instalação e testes
-├── LICENSE              # GNU GPL v3 ou posterior
+├── include/             # C module interfaces
+├── src/                 # CLI, TUI, storage, networking, and OAuth
+├── tests/unit/          # Unit tests
+├── docs/                # Guides, architecture, and reviews
+├── Makefile             # Build, install, and test targets
+├── LICENSE              # GNU GPL v3 or later
 └── README.md
 ```
 
-## Começar
+## Getting started
 
-### Requisitos
+### Requirements
 
-Linux, compilador C17 (GCC ou Clang), GNU Make e `pkg-config`. As dependências de desenvolvimento são ncursesw, SQLite3, libcurl, json-c, OpenSSL e libsecret (Secret Service).
+Linux, a C17 compiler (GCC or Clang), GNU Make, and `pkg-config`. Development dependencies are ncursesw, SQLite3, libcurl, json-c, OpenSSL, and libsecret (Secret Service).
 
-Em Debian e Ubuntu, instale as dependências e compile assim:
+On Debian and Ubuntu, install the dependencies and build:
 
 ```sh
 sudo apt update
@@ -67,7 +69,7 @@ cd MailCLI
 make
 ```
 
-O alvo padrão compila o programa e instala `mailcli` em `~/.local/bin`. Adicione esse diretório ao `PATH` se ainda não estiver disponível. Para escolher outro prefixo, use `make PREFIX=/caminho`; por exemplo, `make PREFIX=/usr/local` (pode exigir permissões administrativas).
+The default target builds the program and installs `mailcli` in `~/.local/bin`. Add that directory to your `PATH` if needed. To choose another prefix, use `make PREFIX=/path`; for example, `make PREFIX=/usr/local` (this may require administrator privileges).
 
 ```sh
 mailcli --help
@@ -75,91 +77,91 @@ mailcli --version
 mailcli --tui
 ```
 
-Também é possível executar diretamente o binário de desenvolvimento: `./build/mailcli --help`.
+You can also run the development binary directly: `./build/mailcli --help`.
 
-### Primeiro acesso
+### First sign-in
 
-Cadastre uma conta e teste a conexão. Na primeira autenticação, o programa solicita a senha do provedor sem exibi-la ou inicia o fluxo OAuth:
-
-```sh
-mailcli account-add pessoa@gmail.com
-mailcli login pessoa@gmail.com
-```
-
-Alguns provedores exigem senha específica de aplicativo. Para configurar OAuth, registre um aplicativo no provedor e associe seu identificador:
+Add an account and check the connection. On first authentication, the program prompts for the provider password without displaying it, or starts the OAuth flow:
 
 ```sh
-mailcli oauth-client pessoa@gmail.com SEU_CLIENT_ID
-mailcli login pessoa@gmail.com --oauth2
+mailcli account-add person@gmail.com
+mailcli login person@gmail.com
 ```
 
-Os fluxos OAuth disponíveis são Gmail, contas Microsoft pessoais e Yandex; cada um depende das permissões e políticas do provedor. Veja [configuração de provedores](docs/PROVEDORES.md).
+Some providers require an app-specific password. To use OAuth, register an application with the provider and associate its client ID with the account:
 
-## Comandos principais
+```sh
+mailcli oauth-client person@gmail.com YOUR_CLIENT_ID
+mailcli login person@gmail.com --oauth2
+```
 
-| Objetivo | Comando |
+OAuth flows are available for Gmail, personal Microsoft accounts, and Yandex; each depends on the provider's permissions and policies. See [provider setup](docs/PROVEDORES.md).
+
+## Key commands
+
+| Task | Command |
 | --- | --- |
-| Ver a ajuda | `mailcli --help` |
-| Abrir a interface interativa | `mailcli --tui` |
-| Listar, cadastrar ou remover contas | `mailcli accounts` · `mailcli account-add EMAIL` · `mailcli account-remove EMAIL` |
-| Listar pastas e contatos | `mailcli folders EMAIL` · `mailcli contacts EMAIL` |
-| Ver a caixa Principal | `mailcli inbox EMAIL -m` |
-| Filtrar por categoria | `mailcli inbox EMAIL -s` (Social), `-o` (Promoções), `-u` (Atualizações), `-f` (Fóruns) |
-| Pesquisar mensagens | `mailcli search EMAIL TERMO` |
-| Ler ou alterar uma mensagem | `mailcli read EMAIL UID` · `mailcli act EMAIL UID AÇÃO` |
-| Enviar mensagem | `mailcli send EMAIL --to DESTINO --subject "Assunto" --body "Texto"` |
-| Responder ou encaminhar | `mailcli reply EMAIL UID --body "Texto"` · `mailcli forward EMAIL UID DESTINO --body "Texto"` |
-| Baixar anexos ou exportar EML | `mailcli attachments EMAIL UID` · `mailcli export EMAIL UID` |
-| Trocar o idioma | `mailcli -l en_US` · `mailcli -l pt_BR` · `mailcli -l es_ES` |
+| Show help | `mailcli --help` |
+| Open the interactive interface | `mailcli --tui` |
+| List, add, or remove accounts | `mailcli accounts` · `mailcli account-add EMAIL` · `mailcli account-remove EMAIL` |
+| List folders and contacts | `mailcli folders EMAIL` · `mailcli contacts EMAIL` |
+| View the Primary inbox | `mailcli inbox EMAIL -m` |
+| Filter by category | `mailcli inbox EMAIL -s` (Social), `-o` (Promotions), `-u` (Updates), `-f` (Forums) |
+| Search messages | `mailcli search EMAIL TERM` |
+| Read or change a message | `mailcli read EMAIL UID` · `mailcli act EMAIL UID ACTION` |
+| Send a message | `mailcli send EMAIL --to RECIPIENT --subject "Subject" --body "Text"` |
+| Reply or forward | `mailcli reply EMAIL UID --body "Thanks for your message."` · `mailcli forward EMAIL UID RECIPIENT --body "See below."` |
+| Download attachments or export EML | `mailcli attachments EMAIL UID` · `mailcli export EMAIL UID` |
+| Change the language | `mailcli -l en_US` · `mailcli -l pt_BR` · `mailcli -l es_ES` |
 
-`mailcli inbox EMAIL` mostra Principal por padrão. A categoria Compras também pode ser selecionada com `--category compras`. Para ver parâmetros, filtros e exemplos de cada operação, execute `mailcli COMANDO --help` ou consulte o [guia de utilização](docs/UTILIZACAO.md).
+`mailcli inbox EMAIL` shows the Primary category by default. Select Purchases with `--category compras`. For command options and examples, run `mailcli COMMAND --help` or read the [usage guide](docs/UTILIZACAO.md).
 
-## Interface interativa
+## Interactive interface
 
-Inicie a TUI com `mailcli --tui`. Selecione uma conta com as setas e Enter; `A` adiciona uma conta. A barra lateral reúne pastas como Caixa de entrada, Sinalizados, Adiados, Enviados, Rascunhos, Compras, Importantes, Programados, Spam e Lixeira, conforme o que o servidor disponibiliza.
+Start the TUI with `mailcli --tui`. Select an account with the arrow keys and Enter; press `A` to add an account. The sidebar includes folders such as Inbox, Starred, Snoozed, Sent, Drafts, Purchases, Important, Scheduled, Spam, and Trash, depending on what the server provides.
 
-Na caixa de entrada, as teclas `1` a `6` alternam entre Principal, Social, Promoções, Atualizações, Fóruns e Compras. Enter abre a mensagem selecionada; `C` compõe uma mensagem; `F` escolhe uma pasta; `/` filtra localmente e `G` pesquisa no servidor. `U` filtra não lidas, `V` filtra sinalizadas, `L` atualiza, `M` abre recursos adicionais e `Q` sai. A tecla `H` abre a ajuda da TUI; `Esc` fecha menus e cancela operações em andamento.
+In the inbox, keys `1` through `6` switch between Primary, Social, Promotions, Updates, Forums, and Purchases. Enter opens the selected message; `C` composes a message; `F` selects a folder; `/` filters locally and `G` searches the server. `U` filters unread messages, `V` filters starred messages, `L` refreshes, `M` opens additional features, and `Q` exits. Press `H` to open TUI help; `Esc` closes menus and cancels ongoing operations.
 
-A TUI também oferece navegação por mouse. A sincronização busca cabeçalhos em segundo plano; o conteúdo completo é carregado ao abrir cada mensagem. Consulte [atalhos e fluxo de utilização](docs/UTILIZACAO.md) para detalhes e demais ações.
+The TUI also supports mouse navigation. Background synchronization fetches message headers; the full message body is loaded when you open a message. See the [usage and shortcuts guide](docs/UTILIZACAO.md) for more details.
 
-## Segurança e privacidade
+## Security and privacy
 
-- As conexões IMAP, SMTP e OAuth usam TLS com validação de certificado.
-- Senhas, segredos OAuth e tokens de renovação são guardados no cofre de credenciais do sistema quando o Secret Service está disponível. Sem o cofre, credenciais OAuth não são persistidas em texto puro.
-- O banco e o cache de mensagens ficam em `~/.local/share/mailcli/` (ou em `$XDG_DATA_HOME/mailcli/`) com permissões privadas. **O conteúdo do cache local não é cifrado em repouso**; proteja a conta de usuário e o disco do computador.
-- `mailcli config export` cria um backup cifrado com AES-256-GCM e senha própria. Guarde essa senha com segurança: ela é necessária para importar o backup.
-- Não compartilhe o banco local, arquivos de backup, senhas ou tokens. O MailCLI não envia credenciais para este repositório.
+- IMAP, SMTP, and OAuth connections use TLS with certificate validation.
+- Passwords, OAuth secrets, and refresh tokens are stored in the system credential vault when Secret Service is available. Without the vault, OAuth credentials are not persisted in plaintext.
+- The database and message cache are stored in `~/.local/share/mailcli/` (or `$XDG_DATA_HOME/mailcli/`) with private permissions. **The local cache contents are not encrypted at rest**; protect your user account and computer storage.
+- `mailcli config export` creates an AES-256-GCM encrypted backup protected by its own password. Keep that password safe; it is required to import the backup.
+- Do not share the local database, backup files, passwords, or tokens. MailCLI does not send credentials to this repository.
 
-Consulte [provedores e limitações](docs/PROVEDORES.md) e [arquitetura](docs/ARQUITETURA.md) para os detalhes técnicos.
+See [providers and limitations](docs/PROVEDORES.md) and the [architecture guide](docs/ARQUITETURA.md) for technical details.
 
-## Desenvolvimento
+## Development
 
 ```sh
-make          # Compila e instala em ~/.local/bin
-make test     # Executa testes de armazenamento, provedores, rede e comandos de ajuda
-make debug    # Compila com símbolos e sanitizers
-make release  # Compila otimizado, sem instalar
-make clean    # Remove os arquivos gerados
+make          # Build and install in ~/.local/bin
+make test     # Run storage, provider, network, and help-command tests
+make debug    # Build with debug symbols and sanitizers
+make release  # Optimized build without installing
+make clean    # Remove generated files
 ```
 
-Antes de contribuir, consulte os guias em `docs/`. Descreva as alterações e os testes executados; nunca inclua credenciais, mensagens pessoais, bancos de dados ou backups.
+Before contributing, read the guides in `docs/`. Describe your changes and tests; never include credentials, personal messages, databases, or backups.
 
-## Documentação
+## Documentation
 
-- [Utilização e atalhos](docs/UTILIZACAO.md)
-- [Provedores e OAuth](docs/PROVEDORES.md)
-- [Arquitetura](docs/ARQUITETURA.md)
-- [Protocolos de e-mail](docs/PROTOCOLOS_EMAIL.md)
-- [Análise técnica](docs/ANALISE_TECNICA.md)
-- [Análise comparativa](docs/ANALISE_COMPARATIVA.md)
-- [Pesquisa de mercado](docs/PESQUISA_MERCADO.md)
+- [Usage and shortcuts](docs/UTILIZACAO.md)
+- [Providers and OAuth](docs/PROVEDORES.md)
+- [Architecture](docs/ARQUITETURA.md)
+- [Email protocols](docs/PROTOCOLOS_EMAIL.md)
+- [Technical review](docs/ANALISE_TECNICA.md)
+- [Comparative review](docs/ANALISE_COMPARATIVA.md)
+- [Market research](docs/PESQUISA_MERCADO.md)
 
-## Licença
+## License
 
-MailCLI está disponível sob a licença GNU GPL versão 3 ou, a seu critério, qualquer versão posterior. Consulte o arquivo [LICENSE](LICENSE).
+MailCLI is distributed under the GNU General Public License, version 3 or, at your option, any later version. See [LICENSE](LICENSE).
 
 ---
 
 <div align="center">
-  E-mail sob seu controle, direto no terminal.
+  Email under your control, right in the terminal.
 </div>
