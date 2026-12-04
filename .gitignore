@@ -27,6 +27,7 @@
 *.sqlite-shm
 *.sqlite-wal
 *.eml
+!tests/fixtures/mime/*.eml
 *.mbox
 *.msg
 *.pst

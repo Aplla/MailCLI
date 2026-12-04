@@ -1,8 +1,141 @@
 #include "network.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+void test_network_imap_fetch_flags_parser(void)
+{
+    unsigned long uid = 0;
+    int is_read = 0, is_starred = 0;
+    assert(network_parse_imap_fetch_flags(
+        "* 8 FETCH (UID 42 FLAGS (\\Seen \\Flagged))", &uid, &is_read, &is_starred) == 1);
+    assert(uid == 42 && is_read && is_starred);
+    assert(network_parse_imap_fetch_flags(
+        "* 9 FETCH (UID 43 FLAGS (\\Answered))", &uid, &is_read, &is_starred) == 1);
+    assert(uid == 43 && !is_read && !is_starred);
+    assert(network_parse_imap_fetch_flags("* 9 FETCH (UID 0 FLAGS ())",
+        &uid, &is_read, &is_starred) == 0);
+    assert(network_parse_imap_fetch_flags("* 9 FETCH (UID 43 FLAGS (\\Seen",
+        &uid, &is_read, &is_starred) == 0);
+}
+
+void test_network_apply_remote_flags(void)
+{
+    MailMessage message = {.is_read = 0, .is_starred = 1};
+    network_apply_remote_flags(&message, 0, 1, 0);
+    assert(message.is_read == 0 && message.is_starred == 1);
+    network_apply_remote_flags(&message, 1, 1, 0);
+    assert(message.is_read == 1 && message.is_starred == 0);
+}
+
+void test_network_sync_cancel_before_connect(void)
+{
+    Account account = {"cancel@example.invalid", "cancel", "127.0.0.1", 993,
+        "127.0.0.1", 465, MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS,
+        MAIL_SECURITY_IMPLICIT_TLS, "", ""};
+    atomic_bool cancel_requested = ATOMIC_VAR_INIT(1);
+    MailMessage messages[1] = {{0}};
+    size_t count = 42;
+    unsigned long uidvalidity = 42;
+    char error[128] = {0};
+    assert(network_imap_fetch_mailbox_cached_cancelable(&account, "user", "secret", 0,
+        "INBOX", NULL, 0, 0, messages, 1, &count, &uidvalidity,
+        error, sizeof(error), &cancel_requested) == -1);
+    assert(count == 0 && uidvalidity == 0);
+    assert(strstr(error, "cancelada") != NULL);
+}
+
+static size_t read_fixture(const char *path, char **content)
+{
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    assert(fseek(file, 0, SEEK_END) == 0);
+    long length = ftell(file);
+    assert(length >= 0 && (unsigned long)length < 1024UL * 1024UL);
+    rewind(file);
+    *content = malloc((size_t)length + 1);
+    assert(*content != NULL);
+    assert(fread(*content, 1, (size_t)length, file) == (size_t)length);
+    (*content)[length] = '\0';
+    assert(fclose(file) == 0);
+    return (size_t)length;
+}
+
+void test_network_mime_fixtures(void)
+{
+    char *raw = NULL;
+    char output[256];
+    size_t raw_length = read_fixture("tests/fixtures/mime/nested-multipart.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "Hello from nested MIME.") == 0);
+    free(raw);
+
+    raw_length = read_fixture("tests/fixtures/mime/malformed-boundary.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) == 0);
+    free(raw);
+
+    raw_length = read_fixture("tests/fixtures/mime/quoted-printable.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "Primeira linha com espa\xc3\xa7o\nsegunda linha.\n") == 0);
+    free(raw);
+
+    raw_length = read_fixture("tests/fixtures/mime/html-only.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "Ol\xc3\xa1\nA & B") == 0);
+    free(raw);
+}
+
+void test_network_mime_filename_parameters(void)
+{
+    char filename[256];
+    char *fixture = NULL;
+    size_t fixture_length = read_fixture("tests/fixtures/mime/rfc2231-attachment.eml", &fixture);
+    const char *disposition = strstr(fixture, "Content-Disposition: ");
+    assert(disposition != NULL);
+    disposition += strlen("Content-Disposition: ");
+    const char *disposition_end = strchr(disposition, '\n');
+    assert(disposition_end != NULL);
+    if (disposition_end > disposition && disposition_end[-1] == '\r') disposition_end--;
+    char disposition_value[512];
+    size_t disposition_length = (size_t)(disposition_end - disposition);
+    assert(disposition_length < sizeof(disposition_value));
+    memcpy(disposition_value, disposition, disposition_length);
+    disposition_value[disposition_length] = '\0';
+    assert(network_decode_mime_filename(disposition_value, NULL,
+        filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "relat\xc3\xb3rio anual.pdf") == 0);
+    assert(fixture_length > disposition_length);
+    free(fixture);
+
+    assert(network_decode_mime_filename(
+        "attachment; filename=\"fallback.txt\"; filename*=UTF-8''caf%C3%A9%20rapport.pdf",
+        NULL, filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "caf\xc3\xa9 rapport.pdf") == 0);
+    assert(network_decode_mime_filename(NULL,
+        "application/octet-stream; name*=UTF-8'en'archive%20final.bin",
+        filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "archive final.bin") == 0);
+    assert(network_decode_mime_filename(
+        "attachment; filename*0*=UTF-8''caf%C3; filename*1*=%A9.pdf",
+        NULL, filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "caf\xc3\xa9.pdf") == 0);
+    assert(network_decode_mime_filename(
+        "attachment; filename*0*=UTF-8''first; filename*2*=last.pdf",
+        NULL, filename, sizeof(filename)) == 0);
+    assert(network_decode_mime_filename(
+        "attachment; filename*=ISO-8859-1''caf%E9.txt",
+        NULL, filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "caf\xc3\xa9.txt") == 0);
+    assert(network_decode_mime_filename(
+        "attachment; filename=\"fallback.txt\"; filename*=UTF-8''bad%QZ",
+        NULL, filename, sizeof(filename)) == 1);
+    assert(strcmp(filename, "fallback.txt") == 0);
+    assert(network_decode_mime_filename("attachment; filename*=X-UNKNOWN''file.bin",
+        NULL, filename, sizeof(filename)) == 0);
+    assert(filename[0] == '\0');
+}
 
 void test_network_input_validation(void)
 {

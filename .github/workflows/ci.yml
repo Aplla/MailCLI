@@ -1,0 +1,61 @@
+name: C build and tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.compiler }} build and unit tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
+            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            pkg-config
+      - name: Install Clang
+        if: matrix.compiler == 'clang'
+        run: sudo apt-get install -y clang
+      - name: Build and test
+        run: make CC=${{ matrix.compiler }} test
+
+  protocol-integration:
+    name: Local TLS protocol integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
+            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            pkg-config
+      - name: Build and run IMAP/SMTP test servers
+        run: make integration-test
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
+            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            pkg-config
+      - name: Run sanitizer suite
+        run: make asan-ubsan-test

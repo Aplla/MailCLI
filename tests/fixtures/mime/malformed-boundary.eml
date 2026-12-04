@@ -1,0 +1,7 @@
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="missing-close"
+
+--missing-close
+Content-Type: text/plain
+
+This part has no closing delimiter.

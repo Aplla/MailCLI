@@ -366,6 +366,35 @@ int storage_messages_load_recent(sqlite3 *db, const char *email,
         capacity, message_count, uidvalidity);
 }
 
+int storage_mailboxes_load_cached(sqlite3 *db, const char *email,
+                                  char mailboxes[][256], size_t capacity, size_t *count)
+{
+    sqlite3_stmt *statement = NULL;
+    if (db == NULL || email == NULL || mailboxes == NULL || capacity == 0 || count == NULL)
+        return -1;
+    *count = 0;
+    int result = sqlite3_prepare_v2(db,
+        "SELECT mailbox FROM mailbox_cache WHERE account_id="
+        "(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) ORDER BY mailbox COLLATE NOCASE",
+        -1, &statement, NULL);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT);
+    while (result == SQLITE_OK && (result = sqlite3_step(statement)) == SQLITE_ROW) {
+        if (*count == capacity || sqlite3_column_bytes(statement, 0) >= 256) {
+            result = SQLITE_TOOBIG;
+            break;
+        }
+        const unsigned char *mailbox = sqlite3_column_text(statement, 0);
+        if (mailbox == NULL) { result = SQLITE_CORRUPT; break; }
+        (void)snprintf(mailboxes[*count], 256, "%s", (const char *)mailbox);
+        (*count)++;
+        result = SQLITE_OK;
+    }
+    if (result == SQLITE_OK) result = SQLITE_DONE;
+    sqlite3_finalize(statement);
+    if (result != SQLITE_DONE) { *count = 0; return -1; }
+    return 0;
+}
+
 int storage_account_add(sqlite3 *db, const Account *account)
 {
     sqlite3_stmt *statement = NULL;

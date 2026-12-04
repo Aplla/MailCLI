@@ -3,6 +3,7 @@
 
 #include "storage.h"
 #include <stddef.h>
+#include <stdatomic.h>
 
 typedef enum {
     MAIL_ACTION_MARK_READ,
@@ -20,12 +21,26 @@ static inline int network_imap_fetch_item_valid(int completed, int transport_ok,
         (cached || (!response_failed && response_available));
 }
 
+static inline void network_apply_remote_flags(MailMessage *message, int flags_valid,
+                                              int is_read, int is_starred)
+{
+    if (message != NULL && flags_valid) {
+        message->is_read = is_read != 0;
+        message->is_starred = is_starred != 0;
+    }
+}
+
 MailCategory network_classify_message_category(const char *headers, size_t header_length,
                                                 const char *from, const char *subject,
                                                 int gmail_extensions);
 size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity);
 size_t network_extract_text_body(const char *raw, size_t raw_length,
                                  char *output, size_t capacity);
+int network_decode_mime_filename(const char *content_disposition,
+                                 const char *content_type,
+                                 char *output, size_t capacity);
+int network_parse_imap_fetch_flags(const char *line, unsigned long *uid,
+                                   int *is_read, int *is_starred);
 
 int network_imap_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
 int network_smtp_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size);
@@ -44,6 +59,13 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
                                     size_t cached_count, unsigned long cached_uidvalidity,
                                     MailMessage *messages, size_t capacity, size_t *message_count,
                                     unsigned long *uidvalidity, char *error, size_t error_size);
+int network_imap_fetch_mailbox_cached_cancelable(const Account *account, const char *username,
+                                    const char *secret, int oauth2, const char *mailbox,
+                                    const MailMessage *cached_messages, size_t cached_count,
+                                    unsigned long cached_uidvalidity, MailMessage *messages,
+                                    size_t capacity, size_t *message_count,
+                                    unsigned long *uidvalidity, char *error, size_t error_size,
+                                    atomic_bool *cancel_requested);
 int network_imap_fetch_message(const Account *account, const char *username, const char *secret,
                                int oauth2, const char *mailbox, unsigned long uid,
                                MailMessage *message, char *error, size_t error_size);

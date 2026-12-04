@@ -1,0 +1,5 @@
+From: sender@example.invalid
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<html><body><h1>Olá</h1><p>A &amp; B</p></body></html>

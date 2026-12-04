@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recepción-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envío-SMTP-0B7285)
-![Versión](https://img.shields.io/badge/versión-1.3-2F9E44)
+![Versión](https://img.shields.io/badge/versión-1.4-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ El programa se conecta a servidores IMAP y SMTP, mantiene una caché local para 
 | Interfaz | Uso con teclado y ratón, varias cuentas, actualización en segundo plano y atajos configurables. |
 | Idiomas | Inglés (`en_US`), portugués (`pt_BR`) y español (`es_ES`) en CLI y TUI. |
 
-MailCLI 1.3 incorpora una validación de entradas más estricta, protecciones para la base de datos local y mejoras en el manejo de credenciales, OAuth y transferencias SMTP. Consulta [proveedores y limitaciones](docs/PROVEDORES.md) para ver la compatibilidad de autenticación. Proton Mail mediante Bridge y OAuth para Yahoo/AOL y Zoho no están integrados.
+MailCLI 1.4 incorpora acceso sin conexión a la bandeja de entrada, cierre coordinado de la sincronización en segundo plano, límites para la sincronización IMAP, copias cifradas versionadas y mayor compatibilidad MIME. Consulta [proveedores y limitaciones](docs/PROVEDORES.md) para ver la compatibilidad de autenticación. Proton Mail mediante Bridge y OAuth para Yahoo/AOL y Zoho no están integrados.
 
 ## Estructura del proyecto
 
@@ -118,9 +118,9 @@ Hay flujos OAuth disponibles para Gmail, cuentas personales de Microsoft y Yande
 
 ## Interfaz interactiva
 
-Inicia la TUI con `mailcli --tui`. Selecciona una cuenta con las flechas y Enter; pulsa `A` para añadir una cuenta. La barra lateral incluye carpetas como Entrada, Destacados, Pospuestos, Enviados, Borradores, Compras, Importantes, Programados, Spam y Papelera, según lo que ofrezca el servidor.
+Inicia la TUI con `mailcli --tui`. Selecciona una cuenta con las flechas y Enter; pulsa `O` para abrir la caché local sin conexión o `A` para añadir una cuenta. El modo sin conexión no autentica ni conecta, muestra las carpetas guardadas en caché y desactiva las acciones que dependen del servidor. Muestra hasta 300 mensajes recientes por carpeta, con cuerpos limitados a 4 KiB; la caché no es un archivo completo del correo. La barra lateral incluye carpetas como Entrada, Destacados, Pospuestos, Enviados, Borradores, Compras, Importantes, Programados, Spam y Papelera, según lo que ofrezca el servidor.
 
-En la bandeja de entrada, las teclas `1` a `6` alternan entre Principal, Social, Promociones, Actualizaciones, Foros y Compras. Enter abre el mensaje seleccionado; `C` redacta un mensaje; `F` selecciona una carpeta; `/` filtra localmente y `G` busca en el servidor. `U` filtra los mensajes no leídos, `V` filtra los destacados, `L` actualiza, `M` abre más funciones y `Q` sale. Pulsa `H` para abrir la ayuda de la TUI; `Esc` cierra los menús y cancela las operaciones en curso.
+En la bandeja de entrada, las teclas `1` a `6` alternan entre Principal, Social, Promociones, Actualizaciones, Foros y Compras. Enter abre el mensaje seleccionado; `C` redacta un mensaje; `F` selecciona una carpeta; `/` filtra localmente y `G` busca en el servidor. `U` filtra los mensajes no leídos, `V` filtra los destacados, `L` actualiza, `M` abre más funciones y `Q` sale. Pulsa `H` para abrir la ayuda de la TUI; `Esc` cierra los menús. Al salir de la cuenta o del programa, la sincronización en segundo plano recibe una señal de cancelación y la TUI espera a que termine el hilo.
 
 La TUI también permite navegar con el ratón. La sincronización en segundo plano obtiene los encabezados; el cuerpo completo se carga al abrir cada mensaje. Consulta la [guía de uso y atajos](docs/UTILIZACAO.md) para más detalles.
 
@@ -137,8 +137,11 @@ Consulta [proveedores y limitaciones](docs/PROVEDORES.md) y la [guía de arquite
 ## Desarrollo
 
 ```sh
-make          # Compila e instala en ~/.local/bin
-make test     # Ejecuta pruebas de almacenamiento, proveedores, red y comandos de ayuda
+make          # Compila sin instalar
+make install  # Instala en ~/.local/bin
+make test     # Ejecuta pruebas de almacenamiento, proveedores, red, CLI/TUI sin conexión y ayuda
+make integration-test # Prueba IMAP/SMTP con servidores TLS locales simulados
+make asan-ubsan-test # Ejecuta pruebas con AddressSanitizer y UndefinedBehaviorSanitizer
 make debug    # Compila con símbolos de depuración y sanitizadores
 make release  # Compilación optimizada sin instalar
 make clean    # Elimina los archivos generados

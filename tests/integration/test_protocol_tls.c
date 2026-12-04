@@ -1,0 +1,346 @@
+#define _POSIX_C_SOURCE 200809L
+#include "network.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+typedef enum { TEST_IMAP, TEST_SMTP } TestProtocol;
+
+typedef struct {
+    int listener;
+    int port;
+    TestProtocol protocol;
+    int reject_auth;
+    int disconnect_after_greeting;
+    int malformed_greeting;
+    const char *certificate_path;
+    const char *key_path;
+} TestServer;
+
+static int loopback_unavailable;
+
+static int ssl_write_all(SSL *ssl, const char *text)
+{
+    size_t length = strlen(text), offset = 0;
+    while (offset < length) {
+        int amount = SSL_write(ssl, text + offset, (int)(length - offset));
+        if (amount <= 0) return -1;
+        offset += (size_t)amount;
+    }
+    return 0;
+}
+
+static int ssl_read_line(SSL *ssl, char *line, size_t capacity)
+{
+    size_t used = 0;
+    if (capacity < 2) return -1;
+    while (used + 1 < capacity) {
+        char byte;
+        int amount = SSL_read(ssl, &byte, 1);
+        if (amount <= 0) return -1;
+        line[used++] = byte;
+        if (byte == '\n') break;
+    }
+    line[used] = '\0';
+    return (int)used;
+}
+
+static void imap_serve(SSL *ssl, const TestServer *server)
+{
+    char line[2048], tag[32];
+    if (server->malformed_greeting) {
+        (void)ssl_write_all(ssl, "not an IMAP greeting\r\n");
+        return;
+    }
+    if (ssl_write_all(ssl, "* OK local test server ready\r\n") != 0) return;
+    if (server->disconnect_after_greeting) return;
+    while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
+        tag[0] = '\0';
+        (void)sscanf(line, "%31s", tag);
+        if (strstr(line, "CAPABILITY") != NULL) {
+            if (ssl_write_all(ssl, "* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGIN\r\n") != 0) return;
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s OK capability complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (strstr(line, "AUTHENTICATE PLAIN") != NULL) {
+            if (strchr(line, ' ') != NULL && strstr(line, "PLAIN ") != NULL &&
+                strstr(line, "PLAIN \r") == NULL && strstr(line, "PLAIN \n") == NULL) {
+                char response[96];
+                (void)snprintf(response, sizeof(response), "%s %s\r\n", tag,
+                    server->reject_auth ? "NO authentication rejected" : "OK authenticated");
+                if (ssl_write_all(ssl, response) != 0) return;
+            } else {
+                if (ssl_write_all(ssl, "+ \r\n") != 0 ||
+                    ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+                char response[96];
+                (void)snprintf(response, sizeof(response), "%s %s\r\n", tag,
+                    server->reject_auth ? "NO authentication rejected" : "OK authenticated");
+                if (ssl_write_all(ssl, response) != 0) return;
+            }
+        } else if (strstr(line, " LOGIN ") != NULL) {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s %s\r\n", tag,
+                server->reject_auth ? "NO authentication rejected" : "OK authenticated");
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (strstr(line, "NOOP") != NULL) {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s OK noop complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (strstr(line, "LOGOUT") != NULL) {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "* BYE closing\r\n%s OK logout complete\r\n", tag);
+            (void)ssl_write_all(ssl, response);
+            return;
+        } else {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s BAD unexpected command\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        }
+    }
+}
+
+static void smtp_serve(SSL *ssl, const TestServer *server)
+{
+    char line[2048];
+    if (server->malformed_greeting) {
+        (void)ssl_write_all(ssl, "not an SMTP greeting\r\n");
+        return;
+    }
+    if (ssl_write_all(ssl, "220 localhost ESMTP ready\r\n") != 0) return;
+    if (server->disconnect_after_greeting) return;
+    while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
+        if (strncasecmp(line, "EHLO ", 5) == 0 || strncasecmp(line, "HELO ", 5) == 0) {
+            if (ssl_write_all(ssl, "250-localhost\r\n250 AUTH PLAIN LOGIN\r\n") != 0) return;
+        } else if (strncasecmp(line, "AUTH PLAIN", 10) == 0) {
+            if (ssl_write_all(ssl, server->reject_auth
+                    ? "535 5.7.8 authentication rejected\r\n"
+                    : "235 2.7.0 authentication successful\r\n") != 0) return;
+        } else if (strncasecmp(line, "AUTH LOGIN", 10) == 0) {
+            if (ssl_write_all(ssl, "334 VXNlcm5hbWU6\r\n") != 0 ||
+                ssl_read_line(ssl, line, sizeof(line)) <= 0 ||
+                ssl_write_all(ssl, "334 UGFzc3dvcmQ6\r\n") != 0 ||
+                ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+            if (ssl_write_all(ssl, server->reject_auth
+                    ? "535 5.7.8 authentication rejected\r\n"
+                    : "235 2.7.0 authentication successful\r\n") != 0) return;
+        } else if (strncasecmp(line, "NOOP", 4) == 0) {
+            if (ssl_write_all(ssl, "250 2.0.0 noop complete\r\n") != 0) return;
+        } else if (strncasecmp(line, "QUIT", 4) == 0) {
+            (void)ssl_write_all(ssl, "221 2.0.0 bye\r\n");
+            return;
+        } else if (ssl_write_all(ssl, "250 2.0.0 accepted\r\n") != 0) return;
+    }
+}
+
+static void *test_server_run(void *context)
+{
+    TestServer *server = context;
+    SSL_CTX *ssl_context = SSL_CTX_new(TLS_server_method());
+    assert(ssl_context != NULL);
+    assert(SSL_CTX_use_certificate_file(ssl_context, server->certificate_path, SSL_FILETYPE_PEM) == 1);
+    assert(SSL_CTX_use_PrivateKey_file(ssl_context, server->key_path, SSL_FILETYPE_PEM) == 1);
+    int client = accept(server->listener, NULL, NULL);
+    assert(client >= 0);
+    struct timeval timeout = {.tv_sec = 4, .tv_usec = 0};
+    (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    SSL *ssl = SSL_new(ssl_context);
+    assert(ssl != NULL && SSL_set_fd(ssl, client) == 1);
+    if (SSL_accept(ssl) == 1) {
+        if (server->protocol == TEST_IMAP) imap_serve(ssl, server);
+        else smtp_serve(ssl, server);
+    }
+    SSL_free(ssl);
+    (void)close(client);
+    (void)close(server->listener);
+    SSL_CTX_free(ssl_context);
+    return NULL;
+}
+
+static void create_test_certificate(const char *certificate_path, const char *key_path)
+{
+    EVP_PKEY_CTX *key_context = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY *key = NULL;
+    X509 *certificate = X509_new();
+    assert(key_context != NULL && certificate != NULL);
+    assert(EVP_PKEY_keygen_init(key_context) > 0);
+    assert(EVP_PKEY_CTX_set_rsa_keygen_bits(key_context, 2048) > 0);
+    assert(EVP_PKEY_keygen(key_context, &key) > 0);
+    assert(X509_set_version(certificate, 2) == 1);
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(certificate), 1) == 1);
+    assert(X509_gmtime_adj(X509_get_notBefore(certificate), 0) != NULL);
+    assert(X509_gmtime_adj(X509_get_notAfter(certificate), 3600) != NULL);
+    assert(X509_set_pubkey(certificate, key) == 1);
+    X509_NAME *name = (X509_NAME *)X509_get_subject_name(certificate);
+    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+        (const unsigned char *)"127.0.0.1", -1, -1, 0) == 1);
+    assert(X509_set_issuer_name(certificate, name) == 1);
+    X509V3_CTX extension_context;
+    X509V3_set_ctx(&extension_context, certificate, certificate, NULL, NULL, 0);
+    X509_EXTENSION *extension = X509V3_EXT_conf_nid(NULL, &extension_context,
+        NID_basic_constraints, "critical,CA:TRUE");
+    assert(extension != NULL && X509_add_ext(certificate, extension, -1) == 1);
+    X509_EXTENSION_free(extension);
+    extension = X509V3_EXT_conf_nid(NULL, &extension_context,
+        NID_subject_alt_name, "IP:127.0.0.1");
+    assert(extension != NULL && X509_add_ext(certificate, extension, -1) == 1);
+    X509_EXTENSION_free(extension);
+    assert(X509_sign(certificate, key, EVP_sha256()) > 0);
+    FILE *certificate_file = fopen(certificate_path, "wb");
+    FILE *key_file = fopen(key_path, "wb");
+    assert(certificate_file != NULL && key_file != NULL);
+    assert(PEM_write_X509(certificate_file, certificate) == 1);
+    assert(PEM_write_PrivateKey(key_file, key, NULL, NULL, 0, NULL, NULL) == 1);
+    assert(fclose(certificate_file) == 0 && fclose(key_file) == 0);
+    X509_free(certificate);
+    EVP_PKEY_free(key);
+    EVP_PKEY_CTX_free(key_context);
+}
+
+static int start_server(TestServer *server, TestProtocol protocol, int reject_auth,
+                        int disconnect_after_greeting, int malformed_greeting,
+                        const char *certificate_path, const char *key_path,
+                        pthread_t *thread)
+{
+    struct sockaddr_in address = {0};
+    socklen_t address_length = sizeof(address);
+    server->listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (server->listener < 0) {
+        loopback_unavailable = 1;
+        return -1;
+    }
+    int reuse = 1;
+    (void)setsockopt(server->listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (bind(server->listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        int bind_error = errno;
+        (void)close(server->listener);
+        if (bind_error == EPERM || bind_error == EACCES) {
+            loopback_unavailable = 1;
+            return -1;
+        }
+        errno = bind_error;
+        perror("bind loopback test server");
+        abort();
+    }
+    assert(listen(server->listener, 1) == 0);
+    assert(getsockname(server->listener, (struct sockaddr *)&address, &address_length) == 0);
+    server->port = ntohs(address.sin_port);
+    server->protocol = protocol;
+    server->reject_auth = reject_auth;
+    server->disconnect_after_greeting = disconnect_after_greeting;
+    server->malformed_greeting = malformed_greeting;
+    server->certificate_path = certificate_path;
+    server->key_path = key_path;
+    assert(pthread_create(thread, NULL, test_server_run, server) == 0);
+    return 0;
+}
+
+static void run_auth_case(TestProtocol protocol, int reject_auth, int trust_certificate,
+                          const char *certificate_path, const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, protocol, reject_auth, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        trust_certificate ? certificate_path : "", ""};
+    char error[256] = {0};
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
+        : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    if (!trust_certificate || reject_auth) assert(result != 0);
+    else assert(result == 0);
+    if (reject_auth) assert(error[0] != '\0');
+}
+
+static void run_disconnect_case(TestProtocol protocol, const char *certificate_path,
+                                const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, protocol, 0, 1, 0,
+            certificate_path, key_path, &thread) != 0)
+        return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char error[256] = {0};
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
+        : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result != 0);
+}
+
+static void run_malformed_greeting_case(TestProtocol protocol,
+                                        const char *certificate_path,
+                                        const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, protocol, 0, 0, 1,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char error[256] = {0};
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
+        : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result != 0);
+}
+
+int main(void)
+{
+    char directory[] = "/tmp/mailcli-protocol-test-XXXXXX";
+    assert(mkdtemp(directory) != NULL);
+    char certificate_path[512], key_path[512];
+    (void)snprintf(certificate_path, sizeof(certificate_path), "%s/cert.pem", directory);
+    (void)snprintf(key_path, sizeof(key_path), "%s/key.pem", directory);
+    create_test_certificate(certificate_path, key_path);
+    run_auth_case(TEST_IMAP, 0, 1, certificate_path, key_path);
+    run_auth_case(TEST_IMAP, 1, 1, certificate_path, key_path);
+    run_auth_case(TEST_IMAP, 0, 0, certificate_path, key_path);
+    run_auth_case(TEST_SMTP, 0, 1, certificate_path, key_path);
+    run_auth_case(TEST_SMTP, 1, 1, certificate_path, key_path);
+    run_auth_case(TEST_SMTP, 0, 0, certificate_path, key_path);
+    run_disconnect_case(TEST_IMAP, certificate_path, key_path);
+    run_disconnect_case(TEST_SMTP, certificate_path, key_path);
+    run_malformed_greeting_case(TEST_IMAP, certificate_path, key_path);
+    run_malformed_greeting_case(TEST_SMTP, certificate_path, key_path);
+    if (loopback_unavailable) {
+        (void)unlink(certificate_path);
+        (void)unlink(key_path);
+        (void)rmdir(directory);
+        puts("IMAP/SMTP integration tests skipped: loopback sockets are unavailable in this environment");
+        return 77;
+    }
+    assert(unlink(certificate_path) == 0);
+    assert(unlink(key_path) == 0);
+    assert(rmdir(directory) == 0);
+    puts("IMAP/SMTP TLS authentication integration tests passed");
+    return 0;
+}

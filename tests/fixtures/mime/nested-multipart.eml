@@ -1,0 +1,24 @@
+From: sender@example.invalid
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer-boundary"
+
+--outer-boundary
+Content-Type: multipart/alternative; boundary="inner-boundary"
+
+--inner-boundary
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: base64
+
+SGVsbG8gZnJvbSBuZXN0ZWQgTUlNRS4=
+--inner-boundary
+Content-Type: text/html; charset=UTF-8
+
+<p>HTML fallback</p>
+--inner-boundary--
+--outer-boundary
+Content-Type: application/octet-stream; name="ignored.bin"
+Content-Disposition: attachment; filename="ignored.bin"
+Content-Transfer-Encoding: base64
+
+AAECAwQ=
+--outer-boundary--

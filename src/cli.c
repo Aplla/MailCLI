@@ -52,7 +52,7 @@ static int cli_fprintf(FILE *stream, const char *format, ...)
 #define printf(...) cli_printf(__VA_ARGS__)
 #define fprintf(...) cli_fprintf(__VA_ARGS__)
 
-#define MAILCLI_VERSION "1.3"
+#define MAILCLI_VERSION "1.4"
 #define MAILCLI_BOX_INNER_WIDTH 77
 
 static int choose_oauth_login(void);
@@ -563,6 +563,8 @@ typedef struct {
     int oauth2;
 } CliSession;
 
+static int cli_session_open_local(const char *email, CliSession *session);
+
 static void wipe_buffer(void *memory, size_t size)
 {
     volatile unsigned char *p = memory;
@@ -898,17 +900,7 @@ static int cli_session_open(const char *email, CliSession *session, int imap_req
 {
     char mode[32] = {0}, error[256] = {0}, client_secret[4096] = {0};
     int saved_password;
-    const char *database_path = storage_default_path();
-    memset(session, 0, sizeof(*session));
-    (void)umask(0077);
-    if (database_path == NULL || storage_open(&session->db, database_path) != 0) return -1;
-    if (storage_account_get(session->db, email, &session->account,
-            session->email, sizeof(session->email), session->imap_host, sizeof(session->imap_host),
-            session->smtp_host, sizeof(session->smtp_host), session->ca_file, sizeof(session->ca_file),
-            session->client_id, sizeof(session->client_id)) != 0) {
-        fprintf(stderr, "Conta não cadastrada: %s\n", email);
-        return -1;
-    }
+    if (cli_session_open_local(email, session) != 0) return -1;
     if (session->account.provider == MAIL_PROVIDER_CUSTOM) {
         ProviderProfile profile;
         if (provider_detect(session->email, &profile) == 1) {
@@ -955,7 +947,7 @@ static int cli_session_open(const char *email, CliSession *session, int imap_req
         if (oauth_authorize_with_client_secret(session->db, &session->account,
                 client_secret[0] ? client_secret : NULL, session->secret,
                 sizeof(session->secret), error, sizeof(error)) != 0) {
-        print_error_value("Falha na autorização: ", error[0] ? error : "confira a configuração OAuth");
+            print_error_value("Falha na autorização: ", error[0] ? error : "confira a configuração OAuth");
             wipe_buffer(client_secret, sizeof(client_secret));
             return -1;
         }
@@ -979,6 +971,22 @@ static int cli_session_open(const char *email, CliSession *session, int imap_req
             fputs("Aviso: a senha não pôde ser guardada no cofre do sistema.\n", stderr);
     }
     wipe_buffer(client_secret, sizeof(client_secret));
+    return 0;
+}
+
+static int cli_session_open_local(const char *email, CliSession *session)
+{
+    const char *database_path = storage_default_path();
+    memset(session, 0, sizeof(*session));
+    (void)umask(0077);
+    if (database_path == NULL || storage_open(&session->db, database_path) != 0) return -1;
+    if (storage_account_get(session->db, email, &session->account,
+            session->email, sizeof(session->email), session->imap_host, sizeof(session->imap_host),
+            session->smtp_host, sizeof(session->smtp_host), session->ca_file, sizeof(session->ca_file),
+            session->client_id, sizeof(session->client_id)) != 0) {
+        fprintf(stderr, "Conta não cadastrada: %s\n", email);
+        return -1;
+    }
     return 0;
 }
 
@@ -1335,7 +1343,17 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
         else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) saved_filter = argv[++i];
         else goto bad_args;
     }
-    if (cli_session_open(argv[2], &session, 1) != 0) { cli_session_close(&session); free(messages); return 1; }
+    if (offline && remote_search) {
+        print_error_message(_("A opção --offline só pode ser usada com inbox; para filtrar o cache, use inbox --offline --local-search TERMO."));
+        free(messages);
+        return 2;
+    }
+    if ((offline ? cli_session_open_local(argv[2], &session) :
+                   cli_session_open(argv[2], &session, 1)) != 0) {
+        cli_session_close(&session);
+        free(messages);
+        return 1;
+    }
     if (saved_filter != NULL) {
         if (storage_feature_load(session.db, session.email, "filter", saved_filter,
                 saved_filter_fields[0], sizeof(saved_filter_fields[0]),
@@ -2114,8 +2132,38 @@ static int cli_keys_command(int argc, char **argv)
     return 2;
 }
 
-#define MAILCLI_BACKUP_MAGIC "MCLIBK01"
+#define MAILCLI_BACKUP_V1_MAGIC "MCLIBK01"
+#define MAILCLI_BACKUP_MAGIC "MCLIBK02"
+#define MAILCLI_BACKUP_KDF_PBKDF2_SHA256 1U
+#define MAILCLI_BACKUP_KDF_ITERATIONS 600000U
 #define MAILCLI_BACKUP_LIMIT (4U * 1024U * 1024U)
+
+static void backup_store_u32(unsigned char output[4], uint32_t value)
+{
+    output[0] = (unsigned char)(value >> 24);
+    output[1] = (unsigned char)(value >> 16);
+    output[2] = (unsigned char)(value >> 8);
+    output[3] = (unsigned char)value;
+}
+
+static uint32_t backup_load_u32(const unsigned char input[4])
+{
+    return ((uint32_t)input[0] << 24) | ((uint32_t)input[1] << 16) |
+        ((uint32_t)input[2] << 8) | (uint32_t)input[3];
+}
+
+static size_t backup_v2_aad(unsigned char output[45], uint8_t kdf_id,
+                            uint32_t iterations, const unsigned char salt[16],
+                            const unsigned char nonce[12], uint32_t cipher_length)
+{
+    memcpy(output, MAILCLI_BACKUP_MAGIC, 8);
+    output[8] = kdf_id;
+    backup_store_u32(output + 9, iterations);
+    memcpy(output + 13, salt, 16);
+    memcpy(output + 29, nonce, 12);
+    backup_store_u32(output + 41, cipher_length);
+    return 45;
+}
 
 static void wipe_json_credentials(struct json_object *root)
 {
@@ -2144,7 +2192,8 @@ static void backup_put_string(struct json_object *object, const char *key, const
 
 static int backup_write_file(const char *path, const unsigned char *salt,
                              const unsigned char *nonce, const unsigned char *tag,
-                             const unsigned char *cipher, size_t length)
+                             const unsigned char *cipher, size_t length,
+                             uint8_t kdf_id, uint32_t iterations)
 {
     if (length > UINT32_MAX) return -1;
     int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
@@ -2156,9 +2205,13 @@ static int backup_write_file(const char *path, const unsigned char *salt,
         (unsigned char)(length >> 24), (unsigned char)(length >> 16),
         (unsigned char)(length >> 8), (unsigned char)length
     };
+    unsigned char kdf_bytes[4];
+    backup_store_u32(kdf_bytes, iterations);
     int ok = fwrite(MAILCLI_BACKUP_MAGIC, 1, 8, file) == 8 &&
+        fwrite(&kdf_id, 1, 1, file) == 1 &&
+        fwrite(kdf_bytes, 1, sizeof(kdf_bytes), file) == sizeof(kdf_bytes) &&
         fwrite(salt, 1, 16, file) == 16 && fwrite(nonce, 1, 12, file) == 12 &&
-        fwrite(tag, 1, 16, file) == 16 && fwrite(length_bytes, 1, 4, file) == 4 &&
+        fwrite(length_bytes, 1, 4, file) == 4 && fwrite(tag, 1, 16, file) == 16 &&
         fwrite(cipher, 1, length, file) == length;
     if (fclose(file) != 0) ok = 0;
     if (!ok) (void)unlink(path);
@@ -2173,7 +2226,7 @@ static int cli_config_export(const char *path)
     sqlite3 *db = NULL;
     struct json_object *root = json_object_new_object();
     struct json_object *accounts = json_object_new_array();
-    unsigned char salt[16], nonce[12], key[32];
+    unsigned char salt[16], nonce[12], key[32], aad[45];
     unsigned char *cipher = NULL, *plain = NULL;
     const char *serialized = NULL;
     size_t serialized_length = 0;
@@ -2222,7 +2275,8 @@ static int cli_config_export(const char *path)
     size_t plain_length = serialized_length;
     if (plain_length > MAILCLI_BACKUP_LIMIT || RAND_bytes(salt, sizeof(salt)) != 1 ||
         RAND_bytes(nonce, sizeof(nonce)) != 1 ||
-        PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, sizeof(salt), 310000,
+        PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, sizeof(salt),
+            (int)MAILCLI_BACKUP_KDF_ITERATIONS,
             EVP_sha256(), sizeof(key), key) != 1) goto export_done;
     cipher = malloc(plain_length + 16);
     plain = malloc(plain_length + 16);
@@ -2232,16 +2286,20 @@ static int cli_config_export(const char *path)
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int out_length = 0, final_length = 0;
     unsigned char tag[16];
+    uint32_t cipher_length = (uint32_t)plain_length;
+    size_t aad_length = backup_v2_aad(aad, MAILCLI_BACKUP_KDF_PBKDF2_SHA256,
+        MAILCLI_BACKUP_KDF_ITERATIONS, salt, nonce, cipher_length);
     int encrypted = ctx != NULL && EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), NULL) == 1 &&
         EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) == 1 &&
-        EVP_EncryptUpdate(ctx, NULL, &out_length, (const unsigned char *)MAILCLI_BACKUP_MAGIC, 8) == 1 &&
+        EVP_EncryptUpdate(ctx, NULL, &out_length, aad, (int)aad_length) == 1 &&
         EVP_EncryptUpdate(ctx, cipher, &out_length, plain, (int)plain_length) == 1;
     if (encrypted) encrypted = EVP_EncryptFinal_ex(ctx, cipher + out_length, &final_length) == 1 &&
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag) == 1;
     if (ctx != NULL) EVP_CIPHER_CTX_free(ctx);
     if (!encrypted || backup_write_file(path, salt, nonce, tag, cipher,
-            (size_t)(out_length + final_length)) != 0) {
+            (size_t)(out_length + final_length), MAILCLI_BACKUP_KDF_PBKDF2_SHA256,
+            MAILCLI_BACKUP_KDF_ITERATIONS) != 0) {
         print_error_message(_("Não foi possível gravar o backup criptografado."));
         goto export_done;
     }
@@ -2256,6 +2314,7 @@ export_done:
     if (plain) { OPENSSL_cleanse(plain, allocation_size); free(plain); }
     OPENSSL_cleanse(passphrase, sizeof(passphrase));
     OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(aad, sizeof(aad));
     OPENSSL_cleanse(salt, sizeof(salt)); OPENSSL_cleanse(nonce, sizeof(nonce));
     return result;
 }
@@ -2263,8 +2322,10 @@ export_done:
 static int cli_config_import(const char *path)
 {
     char passphrase[1024] = {0};
-    unsigned char salt[16], nonce[12], tag[16], key[32];
-    unsigned char magic[8], length_bytes[4];
+    unsigned char salt[16], nonce[12], tag[16], key[32], aad[45];
+    unsigned char magic[8], length_bytes[4], kdf_bytes[4], kdf_id = 0;
+    uint32_t iterations = 310000U;
+    int backup_v2 = 0;
     unsigned char *cipher = NULL, *plain = NULL;
     size_t allocation_size = 0;
     FILE *file = fopen(path, "rb");
@@ -2272,15 +2333,35 @@ static int cli_config_import(const char *path)
     sqlite3 *db = NULL;
     int result = 1;
     if (file == NULL) { print_error_message(_("Não foi possível abrir o arquivo de backup.")); goto import_done; }
-    if (fread(magic, 1, 8, file) != 8 || memcmp(magic, MAILCLI_BACKUP_MAGIC, 8) != 0 ||
-        fread(salt, 1, sizeof(salt), file) != sizeof(salt) ||
-        fread(nonce, 1, sizeof(nonce), file) != sizeof(nonce) ||
-        fread(tag, 1, sizeof(tag), file) != sizeof(tag) ||
-        fread(length_bytes, 1, sizeof(length_bytes), file) != sizeof(length_bytes)) {
+    if (fread(magic, 1, 8, file) != 8) {
         print_error_message(_("Arquivo de backup inválido.")); goto import_done;
     }
-    size_t cipher_length = ((size_t)length_bytes[0] << 24) | ((size_t)length_bytes[1] << 16) |
-        ((size_t)length_bytes[2] << 8) | (size_t)length_bytes[3];
+    if (memcmp(magic, MAILCLI_BACKUP_V1_MAGIC, 8) == 0) {
+        if (fread(salt, 1, sizeof(salt), file) != sizeof(salt) ||
+            fread(nonce, 1, sizeof(nonce), file) != sizeof(nonce) ||
+            fread(tag, 1, sizeof(tag), file) != sizeof(tag) ||
+            fread(length_bytes, 1, sizeof(length_bytes), file) != sizeof(length_bytes)) {
+            print_error_message(_("Arquivo de backup inválido.")); goto import_done;
+        }
+    } else if (memcmp(magic, MAILCLI_BACKUP_MAGIC, 8) == 0) {
+        backup_v2 = 1;
+        if (fread(&kdf_id, 1, 1, file) != 1 ||
+            fread(kdf_bytes, 1, sizeof(kdf_bytes), file) != sizeof(kdf_bytes) ||
+            fread(salt, 1, sizeof(salt), file) != sizeof(salt) ||
+            fread(nonce, 1, sizeof(nonce), file) != sizeof(nonce) ||
+            fread(length_bytes, 1, sizeof(length_bytes), file) != sizeof(length_bytes) ||
+            fread(tag, 1, sizeof(tag), file) != sizeof(tag)) {
+            print_error_message(_("Arquivo de backup inválido.")); goto import_done;
+        }
+        iterations = backup_load_u32(kdf_bytes);
+        if (kdf_id != MAILCLI_BACKUP_KDF_PBKDF2_SHA256 ||
+            iterations < 100000U || iterations > 2000000U) {
+            print_error_message(_("Arquivo de backup inválido.")); goto import_done;
+        }
+    } else {
+        print_error_message(_("Arquivo de backup inválido.")); goto import_done;
+    }
+    size_t cipher_length = backup_load_u32(length_bytes);
     if (cipher_length == 0 || cipher_length > MAILCLI_BACKUP_LIMIT) {
         print_error_message(_("Arquivo de backup excede o tamanho permitido.")); goto import_done;
     }
@@ -2290,14 +2371,17 @@ static int cli_config_import(const char *path)
     }
     allocation_size = cipher_length + 16;
     if (read_secret(_("Backup passphrase: "), passphrase, sizeof(passphrase)) != 0 ||
-        PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, sizeof(salt), 310000,
+        PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, sizeof(salt), (int)iterations,
             EVP_sha256(), sizeof(key), key) != 1) goto import_done;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int out_length = 0, final_length = 0;
+    size_t aad_length = backup_v2
+        ? backup_v2_aad(aad, kdf_id, iterations, salt, nonce, (uint32_t)cipher_length) : 8U;
+    const unsigned char *aad_data = backup_v2 ? aad : magic;
     int decrypted = ctx != NULL && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), NULL) == 1 &&
         EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) == 1 &&
-        EVP_DecryptUpdate(ctx, NULL, &out_length, magic, sizeof(magic)) == 1 &&
+        EVP_DecryptUpdate(ctx, NULL, &out_length, aad_data, (int)aad_length) == 1 &&
         EVP_DecryptUpdate(ctx, plain, &out_length, cipher, (int)cipher_length) == 1 &&
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, sizeof(tag), tag) == 1;
     if (decrypted) decrypted = EVP_DecryptFinal_ex(ctx, plain + out_length, &final_length) == 1;
@@ -2378,6 +2462,7 @@ import_done:
     if (cipher) { OPENSSL_cleanse(cipher, allocation_size); free(cipher); }
     if (plain) { OPENSSL_cleanse(plain, allocation_size); free(plain); }
     OPENSSL_cleanse(passphrase, sizeof(passphrase)); OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(aad, sizeof(aad));
     OPENSSL_cleanse(salt, sizeof(salt)); OPENSSL_cleanse(nonce, sizeof(nonce)); OPENSSL_cleanse(tag, sizeof(tag));
     return result;
 }

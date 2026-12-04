@@ -16,6 +16,11 @@ void test_network_html_to_text(void);
 void test_network_mime_text_decode(void);
 void test_network_mime_large_body(void);
 void test_network_mime_imap_wrapper(void);
+void test_network_imap_fetch_flags_parser(void);
+void test_network_apply_remote_flags(void);
+void test_network_sync_cancel_before_connect(void);
+void test_network_mime_fixtures(void);
+void test_network_mime_filename_parameters(void);
 
 static void test_v2_schema_migration(void)
 {
@@ -75,6 +80,8 @@ int main(void)
     Account loaded = {0};
     char email_buffer[256], imap_buffer[256], smtp_buffer[256], ca_buffer[512];
     MailMessage input_messages[2] = {{0}}, output_messages[4] = {{0}};
+    char cached_mailboxes[8][256] = {{0}};
+    size_t cached_mailbox_count = 0;
     size_t output_count = 0, contact_count = 0;
     unsigned long uidvalidity = 0;
     char draft_recipient[256], draft_subject[513], draft_body[8193];
@@ -91,6 +98,11 @@ int main(void)
     test_network_mime_text_decode();
     test_network_mime_large_body();
     test_network_mime_imap_wrapper();
+    test_network_imap_fetch_flags_parser();
+    test_network_apply_remote_flags();
+    test_network_sync_cancel_before_connect();
+    test_network_mime_fixtures();
+    test_network_mime_filename_parameters();
     test_v2_schema_migration();
     test_v3_oauth_migration();
     assert(fd >= 0);
@@ -114,6 +126,22 @@ int main(void)
     (void)snprintf(input_messages[1].subject, sizeof(input_messages[1].subject), "Outra mensagem");
     assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 111,
         input_messages, 2) == 0);
+    MailMessage rollback_messages[2] = {input_messages[0], input_messages[1]};
+    rollback_messages[0].uid = 31;
+    rollback_messages[1].uid = 32;
+    (void)snprintf(rollback_messages[1].subject, sizeof(rollback_messages[1].subject),
+        "Rejeitar gravação");
+    assert(sqlite3_exec(db,
+        "CREATE TRIGGER reject_mail_cache BEFORE INSERT ON cached_messages "
+        "WHEN NEW.subject='Rejeitar gravação' BEGIN SELECT RAISE(ABORT,'test'); END",
+        NULL, NULL, NULL) == SQLITE_OK);
+    assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 444,
+        rollback_messages, 2) != 0);
+    assert(storage_messages_load_recent_mailbox(db, account.email, "INBOX",
+        output_messages, 4, &output_count, &uidvalidity) == 0);
+    assert(uidvalidity == 111 && output_count == 2);
+    assert(output_messages[0].uid == 23 && output_messages[1].uid == 7);
+    assert(sqlite3_exec(db, "DROP TRIGGER reject_mail_cache", NULL, NULL, NULL) == SQLITE_OK);
     input_messages[0].uid = 52;
     input_messages[0].category = MAIL_CATEGORY_PROMOTIONS;
     (void)snprintf(input_messages[0].subject, sizeof(input_messages[0].subject), "Mensagem arquivada");
@@ -136,6 +164,15 @@ int main(void)
     assert(storage_messages_load_recent_mailbox(db, account.email, "Compras",
         output_messages, 4, &output_count, &uidvalidity) == 0);
     assert(uidvalidity == 333 && output_count == 1 && output_messages[0].category == MAIL_CATEGORY_PURCHASES);
+    assert(storage_mailboxes_load_cached(db, account.email, cached_mailboxes, 8,
+        &cached_mailbox_count) == 0 && cached_mailbox_count == 3);
+    int saw_inbox = 0, saw_archive = 0, saw_purchases = 0;
+    for (size_t i = 0; i < cached_mailbox_count; ++i) {
+        if (strcmp(cached_mailboxes[i], "INBOX") == 0) saw_inbox = 1;
+        if (strcmp(cached_mailboxes[i], "Arquivo") == 0) saw_archive = 1;
+        if (strcmp(cached_mailboxes[i], "Compras") == 0) saw_purchases = 1;
+    }
+    assert(saw_inbox && saw_archive && saw_purchases);
     assert(storage_draft_save(db, account.email, "destino@example.net", "Rascunho",
         "Texto", "<origem@example.net>", "/tmp/anexo.txt") == 0);
     assert(storage_draft_load(db, account.email, draft_recipient, sizeof(draft_recipient),

@@ -1,0 +1,489 @@
+#define _POSIX_C_SOURCE 200809L
+#include "cli.h"
+#include "i18n.h"
+#include "network.h"
+#include "oauth.h"
+#include "storage.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <locale.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pty.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define TEST_EMAIL "offline-test@example.invalid"
+
+static int login_mode_load_calls;
+static int password_load_calls;
+static int refresh_token_check_calls;
+static int oauth_authorize_calls;
+static int imap_authenticate_calls;
+static int imap_fetch_calls;
+
+int __wrap_oauth_login_mode_load(const char *email, char *mode, size_t capacity)
+{
+    (void)email;
+    login_mode_load_calls++;
+    if (capacity < sizeof("password")) return -1;
+    (void)snprintf(mode, capacity, "%s", "password");
+    return 0;
+}
+
+int __wrap_oauth_password_load(const char *email, char *password, size_t capacity)
+{
+    (void)email;
+    password_load_calls++;
+    if (capacity < sizeof("test-only-secret")) return -1;
+    (void)snprintf(password, capacity, "%s", "test-only-secret");
+    return 0;
+}
+
+int __wrap_oauth_has_refresh_token(const char *email)
+{
+    (void)email;
+    refresh_token_check_calls++;
+    return 0;
+}
+
+int __wrap_oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
+        const char *client_secret_override, char *access_token,
+        size_t token_capacity, char *error, size_t error_capacity)
+{
+    (void)db;
+    (void)account;
+    (void)client_secret_override;
+    (void)access_token;
+    (void)token_capacity;
+    oauth_authorize_calls++;
+    if (error_capacity > 0) (void)snprintf(error, error_capacity, "%s", "unexpected OAuth call");
+    return -1;
+}
+
+int __wrap_oauth_login_mode_store(const char *email, const char *mode)
+{
+    (void)email;
+    (void)mode;
+    return 0;
+}
+
+int __wrap_oauth_credential_export(const char *email, const char *kind,
+        char *value, size_t capacity)
+{
+    (void)email;
+    (void)kind;
+    if (capacity > 0) value[0] = '\0';
+    return -1;
+}
+
+int __wrap_oauth_credential_import(const char *email, const char *kind, const char *value)
+{
+    (void)email;
+    (void)kind;
+    (void)value;
+    return 0;
+}
+
+void __wrap_oauth_forget(const char *email)
+{
+    (void)email;
+}
+
+int __wrap_network_imap_authenticate(const Account *account, const char *username,
+        const char *secret, int oauth2, char *error, size_t error_size)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)error;
+    (void)error_size;
+    imap_authenticate_calls++;
+    return 0;
+}
+
+int __wrap_network_imap_fetch_mailbox_cached(const Account *account, const char *username,
+        const char *secret, int oauth2, const char *mailbox,
+        const MailMessage *cached_messages, size_t cached_count,
+        unsigned long cached_uidvalidity, MailMessage *messages, size_t capacity,
+        size_t *message_count, unsigned long *uidvalidity, char *error, size_t error_size)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)mailbox;
+    (void)cached_messages;
+    (void)cached_count;
+    (void)cached_uidvalidity;
+    (void)error;
+    (void)error_size;
+    imap_fetch_calls++;
+    if (capacity == 0) return -1;
+    memset(&messages[0], 0, sizeof(messages[0]));
+    messages[0].uid = 42;
+    messages[0].category = MAIL_CATEGORY_PRIMARY;
+    (void)snprintf(messages[0].from, sizeof(messages[0].from), "%s", "sender@example.net");
+    (void)snprintf(messages[0].subject, sizeof(messages[0].subject), "%s", "Online test subject");
+    (void)snprintf(messages[0].date, sizeof(messages[0].date), "%s", "2026-12-03");
+    *message_count = 1;
+    *uidvalidity = 123;
+    return 0;
+}
+
+static void reset_call_counts(void)
+{
+    login_mode_load_calls = 0;
+    password_load_calls = 0;
+    refresh_token_check_calls = 0;
+    oauth_authorize_calls = 0;
+    imap_authenticate_calls = 0;
+    imap_fetch_calls = 0;
+}
+
+static void assert_no_auth_or_network_calls(void)
+{
+    assert(login_mode_load_calls == 0);
+    assert(password_load_calls == 0);
+    assert(refresh_token_check_calls == 0);
+    assert(oauth_authorize_calls == 0);
+    assert(imap_authenticate_calls == 0);
+    assert(imap_fetch_calls == 0);
+}
+
+static int run_cli_captured(int argc, char **argv, char *output, size_t output_capacity)
+{
+    FILE *capture = tmpfile();
+    int saved_stdout, saved_stderr, result;
+    size_t bytes_read;
+    assert(capture != NULL);
+    saved_stdout = dup(STDOUT_FILENO);
+    saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stdout >= 0 && saved_stderr >= 0);
+    assert(dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    assert(dup2(fileno(capture), STDERR_FILENO) >= 0);
+
+    result = cli_run(argc, argv);
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+
+    assert(dup2(saved_stdout, STDOUT_FILENO) >= 0);
+    assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    (void)close(saved_stdout);
+    (void)close(saved_stderr);
+    rewind(capture);
+    bytes_read = fread(output, 1, output_capacity - 1, capture);
+    output[bytes_read] = '\0';
+    (void)fclose(capture);
+    return result;
+}
+
+static void create_cached_test_account(void)
+{
+    sqlite3 *db = NULL;
+    Account account = {
+        .email = TEST_EMAIL,
+        .display_name = "Offline test account",
+        .imap_host = "imap.example.invalid",
+        .imap_port = 993,
+        .smtp_host = "smtp.example.invalid",
+        .smtp_port = 465,
+        .provider = MAIL_PROVIDER_CUSTOM,
+        .imap_security = MAIL_SECURITY_IMPLICIT_TLS,
+        .smtp_security = MAIL_SECURITY_IMPLICIT_TLS,
+        .tls_ca_file = "",
+        .oauth_client_id = "test-client-id"
+    };
+    MailMessage message = {.uid = 41, .category = MAIL_CATEGORY_PRIMARY};
+    assert(storage_open(&db, storage_default_path()) == 0);
+    assert(storage_account_add(db, &account) == 0);
+    (void)snprintf(message.from, sizeof(message.from), "%s", "cached-sender@example.net");
+    (void)snprintf(message.subject, sizeof(message.subject), "%s", "Offline cached subject");
+    (void)snprintf(message.date, sizeof(message.date), "%s", "2026-12-03");
+    (void)snprintf(message.body, sizeof(message.body), "%s", "Cached body for the offline test.");
+    assert(storage_messages_save_recent_mailbox(db, TEST_EMAIL, "INBOX", 77,
+        &message, 1) == 0);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void remove_test_data(const char *root)
+{
+    char path[4096];
+    (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3-wal", root);
+    (void)unlink(path);
+    (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3-shm", root);
+    (void)unlink(path);
+    (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3", root);
+    (void)unlink(path);
+    (void)snprintf(path, sizeof(path), "%s/mailcli", root);
+    assert(rmdir(path) == 0);
+    assert(rmdir(root) == 0);
+}
+
+static int run_backup_with_passphrase(const char *operation, const char *path,
+                                      const char *passphrase)
+{
+    int terminal = -1;
+    pid_t child = forkpty(&terminal, NULL, NULL, NULL);
+    assert(child >= 0);
+    if (child == 0) _exit(cli_config_backup_run(operation, path));
+
+    char output[4096] = {0};
+    size_t used = 0;
+    int supplied = 0;
+    int status = 0;
+    for (;;) {
+        struct pollfd descriptor = {.fd = terminal, .events = POLLIN};
+        int ready = poll(&descriptor, 1, 10000);
+        if (ready < 0 && errno == EINTR) continue;
+        assert(ready > 0);
+        if (descriptor.revents & (POLLIN | POLLHUP)) {
+            ssize_t amount = read(terminal, output + used, sizeof(output) - used - 1);
+            if (amount <= 0) break;
+            used += (size_t)amount;
+            output[used] = '\0';
+            if (!supplied && (strstr(output, "passphrase") || strstr(output, "senha de backup"))) {
+                struct termios attributes;
+                int echo_disabled = 0;
+                for (int attempt = 0; attempt < 100; ++attempt) {
+                    if (tcgetattr(terminal, &attributes) == 0 && !(attributes.c_lflag & ECHO)) {
+                        echo_disabled = 1;
+                        break;
+                    }
+                    struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000L};
+                    (void)nanosleep(&delay, NULL);
+                }
+                assert(echo_disabled);
+                char line[256];
+                int line_length = snprintf(line, sizeof(line), "%s\n", passphrase);
+                assert(line_length > 0 && (size_t)line_length < sizeof(line));
+                assert(write(terminal, line, (size_t)line_length) == line_length);
+                supplied = 1;
+            }
+            if (used >= sizeof(output) - 256) break;
+        }
+    }
+    (void)close(terminal);
+    assert(waitpid(child, &status, 0) == child);
+    assert(supplied);
+    assert(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void delete_test_account(const char *email)
+{
+    sqlite3 *db = NULL;
+    assert(storage_open(&db, storage_default_path()) == 0);
+    sqlite3_stmt *statement = NULL;
+    assert(sqlite3_prepare_v2(db, "DELETE FROM accounts WHERE email=? COLLATE NOCASE",
+        -1, &statement, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_step(statement) == SQLITE_DONE);
+    sqlite3_finalize(statement);
+    assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void create_v1_backup(const char *path)
+{
+    static const char json[] =
+        "{\"format\":\"mailcli-config-v1\",\"accounts\":[{"
+        "\"email\":\"legacy-backup@example.invalid\","
+        "\"imap_host\":\"imap.example.invalid\","
+        "\"smtp_host\":\"smtp.example.invalid\","
+        "\"tls_ca_file\":\"\",\"oauth_client_id\":\"\","
+        "\"imap_port\":993,\"smtp_port\":465,\"provider\":0,"
+        "\"imap_security\":1,\"smtp_security\":1,\"credentials\":{}}]}";
+    const unsigned char magic[8] = {'M','C','L','I','B','K','0','1'};
+    unsigned char salt[16] = {0}, nonce[12] = {0}, key[32], tag[16];
+    unsigned char length_bytes[4];
+    unsigned char *cipher = malloc(sizeof(json));
+    assert(cipher != NULL);
+    memset(salt, 0x31, sizeof(salt));
+    memset(nonce, 0x72, sizeof(nonce));
+    assert(PKCS5_PBKDF2_HMAC("test-backup-passphrase", 22, salt, sizeof(salt),
+        310000, EVP_sha256(), sizeof(key), key) == 1);
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    assert(ctx != NULL);
+    int written = 0, final_length = 0;
+    assert(EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1);
+    assert(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(nonce), NULL) == 1);
+    assert(EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) == 1);
+    assert(EVP_EncryptUpdate(ctx, NULL, &written, magic, sizeof(magic)) == 1);
+    assert(EVP_EncryptUpdate(ctx, cipher, &written, (const unsigned char *)json,
+        (int)(sizeof(json) - 1)) == 1);
+    assert(EVP_EncryptFinal_ex(ctx, cipher + written, &final_length) == 1);
+    assert(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag) == 1);
+    EVP_CIPHER_CTX_free(ctx);
+    size_t cipher_length = (size_t)(written + final_length);
+    length_bytes[0] = (unsigned char)(cipher_length >> 24);
+    length_bytes[1] = (unsigned char)(cipher_length >> 16);
+    length_bytes[2] = (unsigned char)(cipher_length >> 8);
+    length_bytes[3] = (unsigned char)cipher_length;
+    FILE *file = fopen(path, "wb");
+    assert(file != NULL);
+    assert(fwrite(magic, 1, sizeof(magic), file) == sizeof(magic));
+    assert(fwrite(salt, 1, sizeof(salt), file) == sizeof(salt));
+    assert(fwrite(nonce, 1, sizeof(nonce), file) == sizeof(nonce));
+    assert(fwrite(tag, 1, sizeof(tag), file) == sizeof(tag));
+    assert(fwrite(length_bytes, 1, sizeof(length_bytes), file) == sizeof(length_bytes));
+    assert(fwrite(cipher, 1, cipher_length, file) == cipher_length);
+    assert(fclose(file) == 0);
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(cipher, sizeof(json));
+    free(cipher);
+}
+
+static void create_backup_variant(const char *source, const char *destination,
+                                  long mutation_offset, int truncate_last,
+                                  int append_extra)
+{
+    FILE *input = fopen(source, "rb");
+    assert(input != NULL && fseek(input, 0, SEEK_END) == 0);
+    long length = ftell(input);
+    assert(length > 0);
+    rewind(input);
+    FILE *output = fopen(destination, "wb");
+    assert(output != NULL);
+    long limit = truncate_last ? length - 1 : length;
+    for (long offset = 0; offset < limit; ++offset) {
+        int byte = fgetc(input);
+        assert(byte != EOF);
+        if (offset == mutation_offset) byte ^= 1;
+        assert(fputc(byte, output) != EOF);
+    }
+    if (append_extra) assert(fputc(0xa5, output) != EOF);
+    assert(fclose(input) == 0 && fclose(output) == 0);
+}
+
+static int run_backup_rejected_without_password(const char *path)
+{
+    int terminal = -1;
+    pid_t child = forkpty(&terminal, NULL, NULL, NULL);
+    assert(child >= 0);
+    if (child == 0) _exit(cli_config_backup_run("import", path));
+    char output[1024] = {0};
+    size_t used = 0;
+    int status = 0;
+    for (;;) {
+        struct pollfd descriptor = {.fd = terminal, .events = POLLIN};
+        int ready = poll(&descriptor, 1, 10000);
+        if (ready < 0 && errno == EINTR) continue;
+        assert(ready > 0);
+        if (descriptor.revents & (POLLIN | POLLHUP)) {
+            ssize_t amount = read(terminal, output + used, sizeof(output) - used - 1);
+            if (amount <= 0) break;
+            used += (size_t)amount;
+            output[used] = '\0';
+            assert(strstr(output, "Backup passphrase:") == NULL);
+        }
+    }
+    (void)close(terminal);
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    return WEXITSTATUS(status);
+}
+
+static void test_backup_v1_and_v2(const char *root)
+{
+    char v2_path[4096], v1_path[4096], variant_path[4096];
+    (void)snprintf(v2_path, sizeof(v2_path), "%s/config-v2.backup", root);
+    (void)snprintf(v1_path, sizeof(v1_path), "%s/config-v1.backup", root);
+    (void)snprintf(variant_path, sizeof(variant_path), "%s/config-v2-variant.backup", root);
+    assert(run_backup_with_passphrase("export", v2_path,
+        "test-backup-passphrase") == 0);
+    FILE *file = fopen(v2_path, "rb");
+    assert(file != NULL);
+    unsigned char magic[8], kdf_id, iterations_bytes[4];
+    assert(fread(magic, 1, sizeof(magic), file) == sizeof(magic));
+    assert(memcmp(magic, "MCLIBK02", 8) == 0);
+    assert(fread(&kdf_id, 1, 1, file) == 1 && kdf_id == 1);
+    assert(fread(iterations_bytes, 1, sizeof(iterations_bytes), file) == sizeof(iterations_bytes));
+    assert((((unsigned)iterations_bytes[0] << 24) | ((unsigned)iterations_bytes[1] << 16) |
+        ((unsigned)iterations_bytes[2] << 8) | (unsigned)iterations_bytes[3]) == 600000U);
+    assert(fclose(file) == 0);
+    assert(run_backup_with_passphrase("import", v2_path,
+        "wrong-backup-passphrase") != 0);
+    create_backup_variant(v2_path, variant_path, 12, 0, 0);
+    assert(run_backup_with_passphrase("import", variant_path,
+        "test-backup-passphrase") != 0);
+    create_backup_variant(v2_path, variant_path, 45, 0, 0);
+    assert(run_backup_with_passphrase("import", variant_path,
+        "test-backup-passphrase") != 0);
+    create_backup_variant(v2_path, variant_path, -1, 1, 0);
+    assert(run_backup_rejected_without_password(variant_path) != 0);
+    create_backup_variant(v2_path, variant_path, -1, 0, 1);
+    assert(run_backup_rejected_without_password(variant_path) != 0);
+    create_backup_variant(v2_path, variant_path, 9, 0, 0);
+    assert(run_backup_rejected_without_password(variant_path) != 0);
+    delete_test_account(TEST_EMAIL);
+    assert(run_backup_with_passphrase("import", v2_path,
+        "test-backup-passphrase") == 0);
+
+    create_v1_backup(v1_path);
+    int legacy_result = run_backup_with_passphrase("import", v1_path,
+        "test-backup-passphrase");
+    assert(legacy_result == 0);
+    delete_test_account(TEST_EMAIL);
+    delete_test_account("legacy-backup@example.invalid");
+    assert(unlink(v2_path) == 0);
+    assert(unlink(v1_path) == 0);
+    assert(unlink(variant_path) == 0);
+}
+
+int main(void)
+{
+    char root_template[] = "/tmp/mailcli-offline-test-XXXXXX";
+    char *root = mkdtemp(root_template);
+    char output[4096];
+    assert(root != NULL);
+    assert(setenv("XDG_DATA_HOME", root, 1) == 0);
+    assert(setenv("XDG_CONFIG_HOME", root, 1) == 0);
+    assert(setenv("MAILCLI_UI", "plain", 1) == 0);
+    (void)setlocale(LC_ALL, "C.UTF-8");
+    i18n_init();
+    create_cached_test_account();
+
+    char *offline_args[] = {"mailcli", "inbox", TEST_EMAIL, "--offline", NULL};
+    reset_call_counts();
+    assert(run_cli_captured(4, offline_args, output, sizeof(output)) == 0);
+    assert(strstr(output, "Offline cached subject") != NULL);
+    assert_no_auth_or_network_calls();
+
+    char *empty_cache_args[] = {
+        "mailcli", "inbox", TEST_EMAIL, "--offline", "--folder", "Archive", NULL
+    };
+    reset_call_counts();
+    assert(run_cli_captured(6, empty_cache_args, output, sizeof(output)) == 1);
+    assert(strstr(output, "There is no local copy of this folder.") != NULL);
+    assert_no_auth_or_network_calls();
+
+    char *offline_search_args[] = {"mailcli", "search", TEST_EMAIL, "term", "--offline", NULL};
+    reset_call_counts();
+    assert(run_cli_captured(5, offline_search_args, output, sizeof(output)) == 2);
+    assert(strstr(output, "The --offline option can only be used with inbox") != NULL);
+    assert_no_auth_or_network_calls();
+
+    char *online_args[] = {"mailcli", "inbox", TEST_EMAIL, "--limit", "1", NULL};
+    reset_call_counts();
+    assert(run_cli_captured(5, online_args, output, sizeof(output)) == 0);
+    assert(strstr(output, "Online test subject") != NULL);
+    assert(login_mode_load_calls == 1);
+    assert(password_load_calls == 1);
+    assert(imap_authenticate_calls == 1);
+    assert(imap_fetch_calls == 1);
+    assert(oauth_authorize_calls == 0);
+
+    test_backup_v1_and_v2(root);
+
+    remove_test_data(root);
+    puts("CLI offline tests passed");
+    return 0;
+}

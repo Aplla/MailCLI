@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recebimento-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envio-SMTP-0B7285)
-![Versão](https://img.shields.io/badge/versão-1.3-2F9E44)
+![Versão](https://img.shields.io/badge/versão-1.4-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ O programa se conecta a servidores IMAP e SMTP, mantém um cache local para leit
 | Interface | TUI com teclado e mouse, múltiplas contas, atualização em segundo plano e atalhos configuráveis. |
 | Idiomas | Inglês (`en_US`), português (`pt_BR`) e espanhol (`es_ES`), no CLI e na TUI. |
 
-O MailCLI 1.3 inclui validação mais rigorosa de entradas, proteção do banco local e melhorias no tratamento de credenciais, OAuth e transferências SMTP. Consulte [provedores e limites](docs/PROVEDORES.md) para ver a compatibilidade de autenticação. Proton Mail via Bridge e OAuth de Yahoo/AOL e Zoho não estão integrados.
+O MailCLI 1.4 inclui acesso offline à caixa de entrada, encerramento coordenado da sincronização em segundo plano, limites para sincronização IMAP, backups cifrados versionados e tratamento MIME ampliado. Consulte [provedores e limites](docs/PROVEDORES.md) para ver a compatibilidade de autenticação. Proton Mail via Bridge e OAuth de Yahoo/AOL e Zoho não estão integrados.
 
 ## Estrutura
 
@@ -118,9 +118,9 @@ Os fluxos OAuth disponíveis são Gmail, contas Microsoft pessoais e Yandex; cad
 
 ## Interface interativa
 
-Inicie a TUI com `mailcli --tui`. Selecione uma conta com as setas e Enter; `A` adiciona uma conta. A barra lateral reúne pastas como Caixa de entrada, Sinalizados, Adiados, Enviados, Rascunhos, Compras, Importantes, Programados, Spam e Lixeira, conforme o que o servidor disponibiliza.
+Inicie a TUI com `mailcli --tui`. Selecione uma conta com as setas e Enter; `O` abre o cache local sem conexão, e `A` adiciona uma conta. O modo offline não autentica nem conecta, lista as pastas em cache e desativa ações que dependem do servidor. Exibe até 300 mensagens recentes por pasta, com corpos limitados a 4 KiB; o cache não é um arquivo completo de e-mails. A barra lateral reúne pastas como Caixa de entrada, Sinalizados, Adiados, Enviados, Rascunhos, Compras, Importantes, Programados, Spam e Lixeira, conforme o que o servidor disponibiliza.
 
-Na caixa de entrada, as teclas `1` a `6` alternam entre Principal, Social, Promoções, Atualizações, Fóruns e Compras. Enter abre a mensagem selecionada; `C` compõe uma mensagem; `F` escolhe uma pasta; `/` filtra localmente e `G` pesquisa no servidor. `U` filtra não lidas, `V` filtra sinalizadas, `L` atualiza, `M` abre recursos adicionais e `Q` sai. A tecla `H` abre a ajuda da TUI; `Esc` fecha menus e cancela operações em andamento.
+Na caixa de entrada, as teclas `1` a `6` alternam entre Principal, Social, Promoções, Atualizações, Fóruns e Compras. Enter abre a mensagem selecionada; `C` compõe uma mensagem; `F` escolhe uma pasta; `/` filtra localmente e `G` pesquisa no servidor. `U` filtra não lidas, `V` filtra sinalizadas, `L` atualiza, `M` abre recursos adicionais e `Q` sai. A tecla `H` abre a ajuda da TUI; `Esc` fecha menus. Ao sair da conta ou do programa, a sincronização em segundo plano recebe um sinal de cancelamento e a TUI aguarda o fim da thread.
 
 A TUI também oferece navegação por mouse. A sincronização busca cabeçalhos em segundo plano; o conteúdo completo é carregado ao abrir cada mensagem. Consulte [atalhos e fluxo de utilização](docs/UTILIZACAO.md) para detalhes e demais ações.
 
@@ -137,8 +137,11 @@ Consulte [provedores e limitações](docs/PROVEDORES.md) e [arquitetura](docs/AR
 ## Desenvolvimento
 
 ```sh
-make          # Compila e instala em ~/.local/bin
-make test     # Executa testes de armazenamento, provedores, rede e comandos de ajuda
+make          # Compila sem instalar
+make install  # Instala em ~/.local/bin
+make test     # Executa testes de armazenamento, provedores, rede, CLI/TUI offline e ajuda
+make integration-test # Testa IMAP/SMTP com servidores TLS locais simulados
+make asan-ubsan-test # Executa testes com AddressSanitizer e UndefinedBehaviorSanitizer
 make debug    # Compila com símbolos e sanitizers
 make release  # Compila otimizado, sem instalar
 make clean    # Remove os arquivos gerados

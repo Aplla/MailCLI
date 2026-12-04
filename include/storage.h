@@ -70,6 +70,8 @@ int storage_messages_load_recent(sqlite3 *db, const char *email,
 int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
                                          MailMessage *messages, size_t capacity,
                                          size_t *message_count, unsigned long *uidvalidity);
+int storage_mailboxes_load_cached(sqlite3 *db, const char *email,
+                                  char mailboxes[][256], size_t capacity, size_t *count);
 int storage_draft_save(sqlite3 *db, const char *email, const char *recipient,
                        const char *subject, const char *body, const char *in_reply_to,
                        const char *attachment_path);

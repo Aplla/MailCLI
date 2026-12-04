@@ -1,0 +1,7 @@
+From: sender@example.invalid
+MIME-Version: 1.0
+Content-Type: application/octet-stream; name="fallback.bin"
+Content-Disposition: attachment; filename="fallback.bin"; filename*=UTF-8''relat%C3%B3rio%20anual.pdf
+Content-Transfer-Encoding: base64
+
+AQIDBA==

@@ -53,6 +53,8 @@ static size_t prompt_contact_count;
 static size_t prompt_contact_next;
 static int inbox_loaded;
 static int inbox_is_cache;
+static int inbox_offline_mode;
+static int inbox_offline_empty;
 static int inbox_syncing;
 static char inbox_notice[128];
 static time_t inbox_notice_until;
@@ -220,6 +222,7 @@ static void init_ui_theme(void)
 typedef struct {
     int active;
     int oauth2;
+    int offline;
     Account account;
     char email[256];
     char imap_host[256];
@@ -246,6 +249,7 @@ typedef struct {
     int active;
     int done;
     int discard_result;
+    atomic_bool cancel_requested;
     char owner_email[256];
     char mailbox[256];
     MailSession session;
@@ -256,6 +260,14 @@ typedef struct {
 } InboxSyncTask;
 
 static InboxSyncTask inbox_sync_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
+static int inbox_sync_is_active(void)
+{
+    (void)pthread_mutex_lock(&inbox_sync_task.mutex);
+    int active = inbox_sync_task.active;
+    (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
+    return active;
+}
 
 static int session_refresh_token(sqlite3 *db, MailSession *session);
 static const char *smtp_error_summary(const char *error);
@@ -548,7 +560,9 @@ static void draw_screen(int rows, int cols, int account_count)
         if (inbox_loaded && inbox_account[0])
             draw_clipped(2, content_x + 20, inbox_account, content_width - 20);
         attrset(COLOR_PAIR(UI_PAIR_MUTED));
-        if (inbox_syncing && inbox_message_count == 0)
+        if (inbox_offline_mode)
+            mvaddstr(3, content_x, _("MODO OFFLINE · dados locais"));
+        else if (inbox_syncing && inbox_message_count == 0)
             mvaddstr(3, content_x, _("Sincronizando mensagens…"));
         else if (inbox_sync_error[0] && inbox_message_count == 0)
             mvprintw(3, content_x, _("Falha ao carregar. %c tenta novamente."), tui_keys[3]);
@@ -590,7 +604,8 @@ static void draw_screen(int rows, int cols, int account_count)
             attrset(COLOR_PAIR(UI_PAIR_MUTED));
             if (inbox_sync_error[0] && inbox_message_count == 0) {
                 mvprintw(6, content_x, _("Falha ao sincronizar: %.80s"), inbox_sync_error);
-            } else mvaddstr(6, content_x, inbox_loaded
+            } else mvaddstr(6, content_x, inbox_offline_empty
+                ? _("Não há cópia local disponível para esta pasta.") : inbox_loaded
                 ? (inbox_search[0] || inbox_unread_only || inbox_starred_only
                     ? _("Nenhuma mensagem corresponde aos filtros.")
                     : (inbox_message_count ? _("Nenhuma mensagem nesta categoria.") : _("Nenhuma mensagem nesta caixa.")))
@@ -720,7 +735,7 @@ static int message_body_needs_refresh(const char *body)
 
 static size_t draw_message_screen(const MailMessage *message, const char *body,
                                   int first_body_row, int body_fetch_failed,
-                                  size_t body_scroll)
+                                  size_t body_scroll, int offline)
 {
     erase();
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
@@ -734,6 +749,10 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     if (body_fetch_failed) {
         attrset(COLOR_PAIR(UI_PAIR_WARNING));
         mvaddstr(first_body_row - 1, 2, _("Não foi possível carregar o texto atualizado desta mensagem."));
+        attrset(COLOR_PAIR(UI_PAIR_BASE));
+    } else if (offline && body[0] == '\0') {
+        attrset(COLOR_PAIR(UI_PAIR_WARNING));
+        mvaddstr(first_body_row - 1, 2, _("O corpo desta mensagem não está disponível na cópia local."));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     }
     size_t body_total = draw_message_body(body, first_body_row, body_scroll);
@@ -758,7 +777,9 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     mvhline(LINES - 1, 0, ' ', COLS);
     attrset(COLOR_PAIR(UI_PAIR_HEADER));
-    mvaddstr(LINES - 1, 1, _("Esc voltar  ↑/↓ ou roda rolar  PgUp/PgDn página  R responder  F encaminhar  A anexos"));
+    mvaddstr(LINES - 1, 1, offline
+        ? _("Esc voltar  ↑/↓ ou roda rolar  PgUp/PgDn página  Modo offline")
+        : _("Esc voltar  ↑/↓ ou roda rolar  PgUp/PgDn página  R responder  F encaminhar  A anexos"));
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     refresh();
     return body_total;
@@ -776,7 +797,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     size_t cached_body_length = strlen(message->body);
     int refresh_body = cached_body_length == 0 || message_body_needs_refresh(message->body) ||
         cached_body_length >= sizeof(message->body) - 1 || cached_body_length == 4095;
-    if (refresh_body) {
+    if (refresh_body && !session->offline) {
         if (session_refresh_token(db, session) == 0 &&
             network_imap_fetch_message_full(&session->account, session->imap_username,
                 session->secret, session->oauth2, inbox_mailbox, message->uid,
@@ -810,7 +831,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     if (body_fetch_failed) first_body_row++;
     size_t body_scroll = 0;
     size_t body_total = draw_message_screen(message, display_body,
-        first_body_row, body_fetch_failed, body_scroll);
+        first_body_row, body_fetch_failed, body_scroll, session->offline);
     timeout(-1);
     int key;
     for (;;) {
@@ -862,10 +883,15 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             }
             if (body_scroll > maximum) body_scroll = maximum;
             body_total = draw_message_screen(message, display_body,
-                first_body_row, body_fetch_failed, body_scroll);
+                first_body_row, body_fetch_failed, body_scroll, session->offline);
             continue;
         }
         if (key == 'r' || key == 'R') {
+            if (session->offline) {
+                draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+                refresh();
+                continue;
+            }
             char recipient[256] = {0}, subject[513] = {0}, body[8193] = {0};
             if (message_reply_address(message->from, recipient, sizeof(recipient)) == 0) {
                 (void)snprintf(subject, sizeof(subject), "%s%s",
@@ -891,6 +917,11 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             return;
         }
         if (key == 'f' || key == 'F') {
+            if (session->offline) {
+                draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+                refresh();
+                continue;
+            }
             char subject[513] = {0}, body[8193] = {0};
             (void)snprintf(subject, sizeof(subject), "%s%s",
                 strncasecmp(message->subject, "Fwd:", 4) == 0 ? "" : "Fwd: ", message->subject);
@@ -903,6 +934,11 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             return;
         }
         if (key == 'a' || key == 'A') {
+            if (session->offline) {
+                draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+                refresh();
+                continue;
+            }
             char directory[512] = {0};
             char saved_names[16][256] = {{0}};
             char attachment_error[256] = {0};
@@ -1458,10 +1494,10 @@ static void draw_login_screen(int rows, int cols)
     mvhline(rows - 2, 0, ACS_HLINE, cols);
     attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
     if (cols >= 72)
-        mvprintw(rows - 1, 1, _("↑/↓ escolher  Enter entrar  %c cadastrar conta  %c sair"),
+        mvprintw(rows - 1, 1, _("↑/↓ escolher  Enter online  O offline  %c cadastrar conta  %c sair"),
             tui_keys[1], tui_keys[0]);
     else
-        mvprintw(rows - 1, 1, _("↑↓ escolher  Enter entrar  %c conta  %c sair"),
+        mvprintw(rows - 1, 1, _("↑↓ escolher  Enter online  O offline  %c conta  %c sair"),
             tui_keys[1], tui_keys[0]);
     attrset(COLOR_PAIR(UI_PAIR_BASE));
     refresh();
@@ -1529,6 +1565,10 @@ static void clear_session(MailSession *session)
 static int session_refresh_token(sqlite3 *db, MailSession *session)
 {
     char error[256] = {0};
+    if (session->offline) {
+        draw_notice(10, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        return -1;
+    }
     if (!session->oauth2) return 0;
     /* O token emitido durante a entrada já serve para a primeira sincronização.
        Renovar logo em seguida podia invalidar o acesso antes de listar a caixa. */
@@ -1573,12 +1613,12 @@ static const char *oauth_failure_message(MailProvider provider, const char *erro
 static void *inbox_sync_worker(void *context)
 {
     InboxSyncTask *task = context;
-    task->result.status = network_imap_fetch_mailbox_cached(&task->session.account,
+    task->result.status = network_imap_fetch_mailbox_cached_cancelable(&task->session.account,
         task->session.imap_username, task->session.secret, task->session.oauth2,
         task->mailbox, task->cached_messages, task->cached_count,
         task->cached_uidvalidity, task->result.messages, MAILCLI_INBOX_LIMIT,
         &task->result.count, &task->result.uidvalidity,
-        task->result.error, sizeof(task->result.error));
+        task->result.error, sizeof(task->result.error), &task->cancel_requested);
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -1587,6 +1627,7 @@ static void *inbox_sync_worker(void *context)
 
 static void update_inbox(sqlite3 *db, MailSession *session)
 {
+    if (session->offline) return;
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
     if (inbox_sync_task.active) {
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
@@ -1613,13 +1654,12 @@ static void update_inbox(sqlite3 *db, MailSession *session)
     memset(&inbox_sync_task.result, 0, sizeof(inbox_sync_task.result));
     inbox_sync_task.done = 0;
     inbox_sync_task.discard_result = 0;
+    atomic_store(&inbox_sync_task.cancel_requested, 0);
     inbox_sync_task.active = 1;
     inbox_syncing = 1;
     inbox_sync_error[0] = '\0';
     int thread_result = pthread_create(&inbox_sync_task.thread, NULL, inbox_sync_worker, &inbox_sync_task);
-    if (thread_result == 0) {
-        (void)pthread_detach(inbox_sync_task.thread);
-    } else {
+    if (thread_result != 0) {
         inbox_sync_task.active = 0;
         inbox_syncing = 0;
         secure_clear(inbox_sync_task.session.secret, sizeof(inbox_sync_task.session.secret));
@@ -1687,6 +1727,10 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
         return;
     }
+    if (pthread_join(inbox_sync_task.thread, NULL) != 0) {
+        (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
+        return;
+    }
     result = inbox_sync_task.result;
     (void)snprintf(owner_email, sizeof(owner_email), "%s", inbox_sync_task.owner_email);
     (void)snprintf(mailbox, sizeof(mailbox), "%s", inbox_sync_task.mailbox);
@@ -1710,8 +1754,6 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
             for (size_t j = 0; j < inbox_message_count; ++j) {
                 if (result.messages[i].uid == inbox_messages[j].uid) {
                     existed = 1;
-                    result.messages[i].is_read = inbox_messages[j].is_read;
-                    result.messages[i].is_starred = inbox_messages[j].is_starred;
                     break;
                 }
             }
@@ -1752,13 +1794,37 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
 static void stop_inbox_sync(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
-    if (inbox_sync_task.active) inbox_sync_task.discard_result = 1;
+    int active = inbox_sync_task.active;
+    pthread_t thread = inbox_sync_task.thread;
+    if (active) {
+        inbox_sync_task.discard_result = 1;
+        atomic_store(&inbox_sync_task.cancel_requested, 1);
+    }
+    (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
+    if (!active || pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&inbox_sync_task.mutex);
+    inbox_sync_task.active = 0;
+    inbox_sync_task.done = 0;
+    inbox_syncing = 0;
+    secure_clear(inbox_sync_task.session.secret, sizeof(inbox_sync_task.session.secret));
+    secure_clear(inbox_sync_task.cached_messages, sizeof(inbox_sync_task.cached_messages));
+    secure_clear(&inbox_sync_task.result, sizeof(inbox_sync_task.result));
     (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
 }
 
 static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessageAction action)
 {
     char error[256] = {0};
+    if (session->offline) {
+        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        refresh(); (void)getch();
+        return;
+    }
+    if (inbox_sync_is_active()) {
+        draw_notice(LINES - 2, _("Aguarde a sincronização terminar antes de alterar mensagens."));
+        refresh(); (void)getch();
+        return;
+    }
     if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
     if (session_refresh_token(db, session) != 0) { refresh(); (void)getch(); return; }
     size_t message_index = inbox_visible_messages[inbox_selected];
@@ -1811,7 +1877,7 @@ static void snooze_selected_message(sqlite3 *db, MailSession *session)
     rebuild_inbox_view();
 }
 
-static int start_session(sqlite3 *db, const char *email, MailSession *session)
+static int start_session(sqlite3 *db, const char *email, MailSession *session, int offline)
 {
     char mode[32] = {0};
     char password[4096] = {0};
@@ -1824,6 +1890,13 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
     int use_oauth = 0;
     Account *account = &session->account;
 
+    if (offline) {
+        if (inbox_sync_is_active()) {
+            draw_notice(10, _("Aguarde a sincronização em andamento terminar antes de abrir offline."));
+            refresh(); (void)getch();
+            return -1;
+        }
+    }
     clear_session(session);
     if (storage_account_get(db, email, account, session->email, sizeof(session->email),
             session->imap_host, sizeof(session->imap_host), session->smtp_host,
@@ -1831,6 +1904,10 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
             session->oauth_client_id, sizeof(session->oauth_client_id)) != 0) {
         draw_notice(10, _("Não foi possível carregar os dados desta conta."));
         refresh(); (void)getch(); return -1;
+    }
+    if (offline) {
+        session->offline = 1;
+        goto session_ready;
     }
     if (provider_default_username(account->provider, session->email, 0,
             session->imap_username, sizeof(session->imap_username)) != 0 ||
@@ -1957,10 +2034,13 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
                     registered_account_state[i] = 1;
         }
     }
+session_ready:
     secure_clear(password, sizeof(password));
     secure_clear(access, sizeof(access));
     secure_clear(client_secret, sizeof(client_secret));
     session->active = 1;
+    inbox_offline_mode = session->offline;
+    inbox_offline_empty = 0;
     (void)snprintf(inbox_mailbox, sizeof(inbox_mailbox), "INBOX");
     inbox_category = MAIL_CATEGORY_PRIMARY;
     inbox_unread_only = 0;
@@ -1976,17 +2056,19 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session)
         inbox_loaded = 1;
         inbox_is_cache = 1;
         inbox_uidvalidity = cached_uidvalidity;
+        inbox_offline_empty = session->offline && cached == 0;
     } else {
         inbox_message_count = 0;
-        inbox_loaded = 0;
-        inbox_is_cache = 0;
+        inbox_loaded = session->offline;
+        inbox_is_cache = session->offline;
         inbox_uidvalidity = 0;
+        inbox_offline_empty = session->offline;
     }
     rebuild_inbox_view();
     getmaxyx(stdscr, rows, cols);
     draw_screen(rows, cols, (int)registered_account_count);
     refresh();
-    update_inbox(db, session);
+    if (!session->offline) update_inbox(db, session);
     if (oauth_storage_warning[0] != '\0') {
         draw_notice(10, oauth_storage_warning);
         refresh(); (void)getch();
@@ -1999,11 +2081,21 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
     char mailboxes[64][256] = {{0}};
     size_t count = 0, selected = 0, scroll = 0;
     char error[256] = {0};
-    if (session_refresh_token(db, session) != 0) return;
-    if (network_imap_list_mailboxes(&session->account, session->imap_username,
-            session->secret, session->oauth2, mailboxes, 64, &count,
-            error, sizeof(error)) != 0) {
+    int list_result;
+    if (session->offline) {
+        list_result = storage_mailboxes_load_cached(db, session->email, mailboxes, 64, &count);
+    } else if (session_refresh_token(db, session) == 0) {
+        list_result = network_imap_list_mailboxes(&session->account, session->imap_username,
+            session->secret, session->oauth2, mailboxes, 64, &count, error, sizeof(error));
+    } else return;
+    if (list_result != 0) {
         draw_notice(LINES - 3, _("Não foi possível listar as pastas da conta."));
+        refresh(); (void)getch(); return;
+    }
+    if (count == 0) {
+        draw_notice(LINES - 3, session->offline
+            ? _("Não há pastas em cache para esta conta.")
+            : _("Não foi possível listar as pastas da conta."));
         refresh(); (void)getch(); return;
     }
     known_mailbox_count = count < 128 ? count : 128;
@@ -2063,6 +2155,7 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
                     inbox_loaded = 1;
                     inbox_is_cache = 1;
                 }
+                inbox_offline_empty = session->offline && !inbox_loaded;
                 inbox_selected = inbox_scroll = 0;
                 rebuild_inbox_view();
                 update_inbox(db, session);
@@ -2096,6 +2189,7 @@ static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbo
         inbox_loaded = 1;
         inbox_is_cache = 1;
     }
+    inbox_offline_empty = session->offline && !inbox_loaded;
     inbox_selected = inbox_scroll = 0;
     rebuild_inbox_view();
     update_inbox(db, session);
@@ -2103,6 +2197,11 @@ static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbo
 
 static void search_remote_mailbox(sqlite3 *db, MailSession *session)
 {
+    if (session->offline) {
+        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        refresh(); (void)getch();
+        return;
+    }
     MailMessage *results = calloc(MAILCLI_INBOX_LIMIT, sizeof(*results));
     size_t count = 0;
     char error[256] = {0};
@@ -2198,6 +2297,7 @@ static void show_tui_help(int signed_in)
     if (!signed_in) {
         (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("↑/↓ ou J/K: selecionar uma conta"));
         (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("Enter ou clique duplo: abrir a conta"));
+        (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("O: abrir usando apenas o cache local, sem autenticação"));
         (void)snprintf(lines[count++], sizeof(lines[0]), _("%c: adicionar conta · Q: sair"), tui_keys[1]);
     } else {
         (void)snprintf(lines[count++], sizeof(lines[0]), "%s", _("↑/↓ ou J/K: mover · Enter: abrir mensagem"));
@@ -2323,6 +2423,16 @@ static void saved_filter_menu(sqlite3 *db)
 
 static void batch_visible_messages(sqlite3 *db, MailSession *session)
 {
+    if (session->offline) {
+        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        refresh(); (void)getch();
+        return;
+    }
+    if (inbox_sync_is_active()) {
+        draw_notice(LINES - 2, _("Aguarde a sincronização terminar antes de alterar mensagens."));
+        refresh(); (void)getch();
+        return;
+    }
     static const char *const choices[] = {"Marcar como lida", "Marcar como não lida", "Sinalizar", "Remover sinalização", "Arquivar", "Excluir"};
     int selected_action = ui_numbered_menu(_("AÇÃO EM LOTE"), choices, 6);
     if (selected_action < 0) return;
@@ -2393,6 +2503,11 @@ static void batch_visible_messages(sqlite3 *db, MailSession *session)
 
 static void template_menu(sqlite3 *db, MailSession *session)
 {
+    if (session->offline) {
+        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        refresh(); (void)getch();
+        return;
+    }
     static const char *const choices[] = {"Escrever usando um modelo", "Salvar rascunho como modelo", "Excluir modelo", "Listar modelos"};
     char name[256] = {0};
     int action = ui_numbered_menu(_("MODELOS"), choices, 4);
@@ -2480,7 +2595,7 @@ static void run_due_scheduled_sends(sqlite3 *db, MailSession *session)
 {
     static time_t next_check;
     time_t now = time(NULL);
-    if (!session->active || now < next_check) return;
+    if (!session->active || session->offline || now < next_check) return;
     next_check = now + 30;
     char names[128][256] = {{0}}; size_t count = 0, sent = 0;
     if (storage_feature_list(db, session->email, "schedule", names, 128, &count) != 0) return;
@@ -2535,7 +2650,7 @@ static void scheduled_menu(sqlite3 *db, MailSession *session)
                 (void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &local);
             if (storage_feature_load(db, session->email, "schedule", names[i], recipient, sizeof(recipient),
                     subject, sizeof(subject), body, sizeof(body), attachment, sizeof(attachment)) == 0)
-                (void)snprintf(details[i], sizeof(details[i]), "%s · %.64s · %.100s · ID %.48s",
+                (void)snprintf(details[i], sizeof(details[i]), "%.32s · %.48s · %.96s · ID %.32s",
                     when, recipient, subject, names[i]);
             else (void)snprintf(details[i], sizeof(details[i]), "%s · ID %.48s", when, names[i]);
         }
@@ -2633,7 +2748,8 @@ static void export_menu(sqlite3 *db, MailSession *session)
                 &session->account, session->imap_username, session->secret, session->oauth2,
                 inbox_mailbox, message->uid, path, filename, sizeof(filename), error, sizeof(error)) == 0) {
             (void)snprintf(inbox_notice, sizeof(inbox_notice), _("EML saved: %s/%s"), path, filename);
-        } else (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", error[0] ? error : _("Could not export the selected message."));
+        } else (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
+            error[0] ? error : _("Could not export the selected message."));
         inbox_notice_until = time(NULL) + 8;
         return;
     }
@@ -2754,6 +2870,11 @@ static void activate_sidebar_item(sqlite3 *db, MailSession *session, int nav)
     if (nav == NAV_DRAFTS && storage_draft_load(db, session->email,
             (char[256]){0}, 256, (char[513]){0}, 513, (char[8193]){0}, 8193,
             (char[256]){0}, 256, (char[512]){0}, 512) == 0) {
+        if (session->offline) {
+            draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+            refresh(); (void)getch();
+            return;
+        }
         compose_message(db, &session->account, session->smtp_username,
             session->secret, session->oauth2, NULL, NULL, NULL, NULL);
         return;
@@ -2783,7 +2904,7 @@ static int handle_mouse_event(MailSession *session, sqlite3 *db, int rows, int c
     if (!session->active) {
         if (event.y >= 6 && (size_t)(event.y - 6) + account_scroll < registered_account_count) {
             account_selected = account_scroll + (size_t)(event.y - 6);
-            if (double_clicked) (void)start_session(db, registered_accounts[account_selected], session);
+            if (double_clicked) (void)start_session(db, registered_accounts[account_selected], session, 0);
         }
         return 1;
     }
@@ -2873,7 +2994,7 @@ int ui_run(void)
             show_tui_help(session.active);
             continue;
         }
-        if (session.active && !inbox_remote_search && time(NULL) >= next_background_sync) {
+        if (session.active && !session.offline && !inbox_remote_search && time(NULL) >= next_background_sync) {
             next_background_sync = time(NULL) + 120;
             update_inbox(db, &session);
             continue;
@@ -2892,7 +3013,9 @@ int ui_run(void)
                 (void)refresh_account_list(db);
             } else if ((key == KEY_ENTER || key == '\n' || key == '\r' || tui_key_pressed(key, 3)) &&
                        registered_account_count > 0) {
-                (void)start_session(db, registered_accounts[account_selected], &session);
+                (void)start_session(db, registered_accounts[account_selected], &session, 0);
+            } else if ((key == 'o' || key == 'O') && registered_account_count > 0) {
+                (void)start_session(db, registered_accounts[account_selected], &session, 1);
             }
         } else if (tui_key_pressed(key, 2)) {
             stop_inbox_sync();
@@ -2900,6 +3023,8 @@ int ui_run(void)
             secure_clear(inbox_messages, sizeof(inbox_messages));
             inbox_loaded = 0;
             inbox_is_cache = 0;
+            inbox_offline_mode = 0;
+            inbox_offline_empty = 0;
             inbox_message_count = 0;
             inbox_account[0] = '\0';
             inbox_search[0] = '\0';
@@ -2914,7 +3039,10 @@ int ui_run(void)
             account_form(db, &account_count);
             (void)refresh_account_list(db);
         } else if (tui_key_pressed(key, 3)) {
-            if (inbox_remote_search) search_remote_mailbox(db, &session);
+            if (session.offline) {
+                draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+                refresh(); (void)getch();
+            } else if (inbox_remote_search) search_remote_mailbox(db, &session);
             else update_inbox(db, &session);
         } else if (tui_key_pressed(key, 5)) {
             activate_sidebar_item(db, &session, NAV_INBOX);

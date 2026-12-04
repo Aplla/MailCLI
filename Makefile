@@ -11,11 +11,15 @@ SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/networ
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 DEPFILES := $(OBJECTS:.o=.d)
 TEST_TARGET := build/test_storage
+TEST_CLI_TARGET := build/test_cli_offline
+TEST_TUI_TARGET := build/test_tui_offline
+TEST_PROTOCOL_TARGET := build/test_protocol_tls
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: all clean debug release test install uninstall
-all: install
+.PHONY: all build clean debug release test integration-test asan-ubsan-test install uninstall
+all: $(TARGET)
+build: $(TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -37,8 +41,31 @@ $(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c $(LDLIBS)
 
-test: $(TEST_TARGET) $(TARGET)
+$(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c include/cli.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
+		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize_with_client_secret \
+		-Wl,--wrap=oauth_login_mode_store -Wl,--wrap=oauth_credential_export \
+		-Wl,--wrap=oauth_credential_import -Wl,--wrap=oauth_forget \
+		-Wl,--wrap=network_imap_authenticate \
+		-Wl,--wrap=network_imap_fetch_mailbox_cached
+
+$(TEST_TUI_TARGET): tests/unit/test_tui_offline.c src/ui.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_tui_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
+		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize \
+		-Wl,--wrap=network_imap_authenticate -Wl,--wrap=network_imap_fetch_mailbox_cached_cancelable
+
+$(TEST_PROTOCOL_TARGET): tests/integration/test_protocol_tls.c src/provider.c src/network.c include/network.h include/provider.h include/storage.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c $(LDLIBS)
+
+test: $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TARGET)
 	./$(TEST_TARGET)
+	./$(TEST_CLI_TARGET)
+	./$(TEST_TUI_TARGET)
 	./$(TARGET) --help >/dev/null
 	./$(TARGET) -h >/dev/null
 	./$(TARGET) --version >/dev/null
@@ -57,6 +84,13 @@ test: $(TEST_TARGET) $(TARGET)
 	./$(TARGET) reply --help >/dev/null
 	./$(TARGET) forward --help >/dev/null
 	./$(TARGET) draft --help >/dev/null
+
+integration-test: $(TEST_PROTOCOL_TARGET)
+	./$(TEST_PROTOCOL_TARGET)
+
+asan-ubsan-test: CFLAGS := -O1 -g3 -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -fsanitize=address,undefined -fno-omit-frame-pointer
+asan-ubsan-test: LDFLAGS += -fsanitize=address,undefined
+asan-ubsan-test: clean test
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(BINDIR)"

@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/incoming-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/outgoing-SMTP-0B7285)
-![Version](https://img.shields.io/badge/version-1.3-2F9E44)
+![Version](https://img.shields.io/badge/version-1.4-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ The program connects to IMAP and SMTP servers, keeps a local cache for reading a
 | Interface | Keyboard and mouse support, multiple accounts, background refresh, and configurable shortcuts. |
 | Languages | English (`en_US`), Portuguese (`pt_BR`), and Spanish (`es_ES`) in the CLI and TUI. |
 
-MailCLI 1.3 adds stricter input validation, local database protections, and improvements to credential handling, OAuth, and SMTP transfers. See [providers and limitations](docs/PROVEDORES.md) for authentication compatibility. Proton Mail via Bridge and OAuth for Yahoo/AOL and Zoho are not integrated.
+MailCLI 1.4 adds offline inbox access, coordinated background sync shutdown, bounded IMAP synchronization, versioned encrypted backups, and expanded MIME handling. See [providers and limitations](docs/PROVEDORES.md) for authentication compatibility. Proton Mail via Bridge and OAuth for Yahoo/AOL and Zoho are not integrated.
 
 ## Project layout
 
@@ -118,9 +118,9 @@ OAuth flows are available for Gmail, personal Microsoft accounts, and Yandex; ea
 
 ## Interactive interface
 
-Start the TUI with `mailcli --tui`. Select an account with the arrow keys and Enter; press `A` to add an account. The sidebar includes folders such as Inbox, Starred, Snoozed, Sent, Drafts, Purchases, Important, Scheduled, Spam, and Trash, depending on what the server provides.
+Start the TUI with `mailcli --tui`. Select an account with the arrow keys and Enter; press `O` to open its local cache offline, or `A` to add an account. Offline mode does not authenticate or connect and disables server actions. It lists cached folders and reads up to 300 recent messages per folder; cached bodies are limited to 4 KiB, so this is not a complete mail archive. The sidebar includes folders such as Inbox, Starred, Snoozed, Sent, Drafts, Purchases, Important, Scheduled, Spam, and Trash, depending on what the server provides.
 
-In the inbox, keys `1` through `6` switch between Primary, Social, Promotions, Updates, Forums, and Purchases. Enter opens the selected message; `C` composes a message; `F` selects a folder; `/` filters locally and `G` searches the server. `U` filters unread messages, `V` filters starred messages, `L` refreshes, `M` opens additional features, and `Q` exits. Press `H` to open TUI help; `Esc` closes menus and cancels ongoing operations.
+In the inbox, keys `1` through `6` switch between Primary, Social, Promotions, Updates, Forums, and Purchases. Enter opens the selected message; `C` composes a message; `F` selects a folder; `/` filters locally and `G` searches the server. `U` filters unread messages, `V` filters starred messages, `L` refreshes, `M` opens additional features, and `Q` exits. Press `H` to open TUI help; `Esc` closes menus. Leaving an account or exiting signals cancellation to the background inbox sync and waits for its worker to finish.
 
 The TUI also supports mouse navigation. Background synchronization fetches message headers; the full message body is loaded when you open a message. See the [usage and shortcuts guide](docs/UTILIZACAO.md) for more details.
 
@@ -137,8 +137,11 @@ See [providers and limitations](docs/PROVEDORES.md) and the [architecture guide]
 ## Development
 
 ```sh
-make          # Build and install in ~/.local/bin
-make test     # Run storage, provider, network, and help-command tests
+make          # Build only
+make install  # Install in ~/.local/bin
+make test     # Run storage, provider, network, offline CLI/TUI, and help tests
+make integration-test # Run local TLS-simulated IMAP/SMTP authentication tests
+make asan-ubsan-test # Run tests with AddressSanitizer and UndefinedBehaviorSanitizer
 make debug    # Build with debug symbols and sanitizers
 make release  # Optimized build without installing
 make clean    # Remove generated files

@@ -38,6 +38,26 @@ static int valid_host(const char *host)
     return provider_valid_host(host);
 }
 
+static int cancel_curl_transfer(void *context, curl_off_t download_total,
+                               curl_off_t download_now, curl_off_t upload_total,
+                               curl_off_t upload_now)
+{
+    (void)download_total;
+    (void)download_now;
+    (void)upload_total;
+    (void)upload_now;
+    atomic_bool *cancel_requested = context;
+    return cancel_requested != NULL && atomic_load(cancel_requested);
+}
+
+static int configure_curl_cancellation(CURL *curl, atomic_bool *cancel_requested)
+{
+    if (cancel_requested == NULL) return 0;
+    return curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_curl_transfer) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel_requested) == CURLE_OK ? 0 : -1;
+}
+
 static size_t discard_response(char *data, size_t size, size_t count, void *context)
 {
     (void)data;
@@ -125,14 +145,14 @@ int network_imap_authenticate(const Account *account, const char *username, cons
 {
     if (account == NULL) return -1;
     return authenticate(account->imap_host, account->imap_port, account->imap_security, username,
-                        secret, oauth2, "", MAIL_PROTOCOL_IMAP, error, error_size);
+                        secret, oauth2, account->tls_ca_file, MAIL_PROTOCOL_IMAP, error, error_size);
 }
 
 int network_smtp_authenticate(const Account *account, const char *username, const char *secret, int oauth2, char *error, size_t error_size)
 {
     if (account == NULL) return -1;
     return authenticate(account->smtp_host, account->smtp_port, account->smtp_security, username,
-                        secret, oauth2, "", MAIL_PROTOCOL_SMTP, error, error_size);
+                        secret, oauth2, account->tls_ca_file, MAIL_PROTOCOL_SMTP, error, error_size);
 }
 
 typedef struct {
@@ -140,8 +160,26 @@ typedef struct {
     size_t length;
     size_t capacity;
     size_t limit;
+    size_t *budget_used;
+    size_t budget_limit;
     int failed;
 } MailBuffer;
+
+#define MAIL_SYNC_RESPONSE_LIMIT (2U * 1024U * 1024U)
+/* Caps active response-buffer capacity within one fetch batch. */
+#define MAIL_SYNC_BUFFER_BUDGET (16U * 1024U * 1024U)
+#define MAIL_SYNC_FETCH_BATCH_SIZE 4U
+
+static void free_mail_buffer(MailBuffer *buffer)
+{
+    if (buffer == NULL) return;
+    if (buffer->budget_used != NULL) {
+        if (buffer->capacity <= *buffer->budget_used) *buffer->budget_used -= buffer->capacity;
+        else *buffer->budget_used = 0;
+    }
+    free(buffer->data);
+    *buffer = (MailBuffer){0};
+}
 
 static size_t collect_mail(char *data, size_t size, size_t count, void *context)
 {
@@ -157,10 +195,18 @@ static size_t collect_mail(char *data, size_t size, size_t count, void *context)
     if (buffer->length + amount + 1 > buffer->capacity) {
         size_t capacity = buffer->capacity ? buffer->capacity : 4096;
         while (capacity < buffer->length + amount + 1) capacity *= 2;
+        size_t growth = capacity - buffer->capacity;
+        if (buffer->budget_used != NULL &&
+            (*buffer->budget_used > buffer->budget_limit ||
+             growth > buffer->budget_limit - *buffer->budget_used)) {
+            buffer->failed = 1;
+            return 0;
+        }
         char *grown = realloc(buffer->data, capacity);
         if (grown == NULL) { buffer->failed = 1; return 0; }
         buffer->data = grown;
         buffer->capacity = capacity;
+        if (buffer->budget_used != NULL) *buffer->budget_used += growth;
     }
     memcpy(buffer->data + buffer->length, data, amount);
     buffer->length += amount;
@@ -856,6 +902,41 @@ static void parse_message(unsigned long uid, const char *raw, MailMessage *messa
         (void)snprintf(message->body, sizeof(message->body), "(Mensagem sem parte de texto legível.)");
 }
 
+int network_parse_imap_fetch_flags(const char *line, unsigned long *uid,
+                                   int *is_read, int *is_starred)
+{
+    if (line == NULL || uid == NULL || is_read == NULL || is_starred == NULL) return -1;
+    size_t length = strlen(line);
+    const char *uid_text = strcasestr(line, "UID ");
+    const char *flags = strcasestr(line, "FLAGS (");
+    if (uid_text == NULL || flags == NULL || uid_text >= line + length || flags >= line + length)
+        return 0;
+    uid_text += 4;
+    char *uid_end = NULL;
+    errno = 0;
+    unsigned long parsed_uid = strtoul(uid_text, &uid_end, 10);
+    const char *flags_end = strchr(flags, ')');
+    if (uid_end == uid_text || parsed_uid == 0 || errno == ERANGE || flags_end == NULL ||
+        uid_end > line + length || flags_end >= line + length) return 0;
+    int seen_exact = 0, starred_exact = 0;
+    const char *cursor = flags + strlen("FLAGS (");
+    while (cursor < flags_end) {
+        while (cursor < flags_end && (*cursor == ' ' || *cursor == '\t')) cursor++;
+        const char *token_end = cursor;
+        while (token_end < flags_end && *token_end != ' ' && *token_end != '\t') token_end++;
+        size_t token_length = (size_t)(token_end - cursor);
+        if (token_length == strlen("\\Seen") && strncasecmp(cursor, "\\Seen", token_length) == 0)
+            seen_exact = 1;
+        if (token_length == strlen("\\Flagged") && strncasecmp(cursor, "\\Flagged", token_length) == 0)
+            starred_exact = 1;
+        cursor = token_end;
+    }
+    *uid = parsed_uid;
+    *is_read = seen_exact;
+    *is_starred = starred_exact;
+    return 1;
+}
+
 size_t network_extract_text_body(const char *raw, size_t raw_length,
                                  char *output, size_t capacity)
 {
@@ -889,6 +970,156 @@ size_t network_extract_text_body(const char *raw, size_t raw_length,
         !extract_mime_part(raw, header_length, body, body_length,
             output, capacity, 0, 1)) return 0;
     return strlen(output);
+}
+
+static int mime_parameter_value(const char *header, const char *wanted,
+                                char *value, size_t capacity)
+{
+    const char *cursor = header;
+    if (header == NULL || wanted == NULL || value == NULL || capacity == 0) return 0;
+    value[0] = '\0';
+    while ((cursor = strchr(cursor, ';')) != NULL) {
+        const char *key = ++cursor;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        key = cursor;
+        while (*cursor && *cursor != '=' && *cursor != ';' && *cursor != '\r' && *cursor != '\n') cursor++;
+        const char *key_end = cursor;
+        while (key_end > key && (key_end[-1] == ' ' || key_end[-1] == '\t')) key_end--;
+        if (*cursor != '=') continue;
+        cursor++;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        size_t key_length = (size_t)(key_end - key);
+        int matches = strlen(wanted) == key_length && strncasecmp(key, wanted, key_length) == 0;
+        char quote = (*cursor == '"' || *cursor == '\'') ? *cursor++ : '\0';
+        size_t used = 0;
+        while (*cursor && (quote ? *cursor != quote : *cursor != ';' && *cursor != '\r' && *cursor != '\n')) {
+            if (quote && *cursor == '\\' && cursor[1] != '\0') cursor++;
+            if (matches) {
+                if (used + 1 >= capacity) return -1;
+                value[used++] = *cursor;
+            }
+            cursor++;
+        }
+        if (matches) {
+            while (used > 0 && (value[used - 1] == ' ' || value[used - 1] == '\t')) used--;
+            value[used] = '\0';
+            return used > 0 ? 1 : 0;
+        }
+        if (*cursor == ';') continue;
+        if (*cursor == '\0') break;
+    }
+    return 0;
+}
+
+static int decode_rfc2231_value(const char *encoded, char *output, size_t capacity)
+{
+    const char *first_quote = strchr(encoded, '\'');
+    const char *second_quote = first_quote ? strchr(first_quote + 1, '\'') : NULL;
+    if (!first_quote || !second_quote || first_quote == encoded) return -1;
+    size_t charset_length = (size_t)(first_quote - encoded);
+    if (!((charset_length == 5 && strncasecmp(encoded, "UTF-8", 5) == 0) ||
+          (charset_length == 8 && strncasecmp(encoded, "US-ASCII", 8) == 0) ||
+          (charset_length == 10 && strncasecmp(encoded, "ISO-8859-1", 10) == 0))) return -1;
+    char charset[32];
+    const char *cursor = second_quote + 1;
+    size_t used = 0;
+    gchar *utf8 = NULL;
+    gsize bytes_read = 0, bytes_written = 0;
+    GError *conversion_error = NULL;
+    memcpy(charset, encoded, charset_length);
+    charset[charset_length] = '\0';
+    char decoded[512];
+    while (*cursor) {
+        unsigned char byte = (unsigned char)*cursor++;
+        if (byte == '%') {
+            int high, low;
+            if (cursor[0] == '\0' || cursor[1] == '\0' ||
+                !g_ascii_isxdigit(cursor[0]) || !g_ascii_isxdigit(cursor[1])) return -1;
+            high = g_ascii_xdigit_value(cursor[0]);
+            low = g_ascii_xdigit_value(cursor[1]);
+            byte = (unsigned char)((high << 4) | low);
+            cursor += 2;
+        }
+        if (byte == '\0' || used + 1 >= sizeof(decoded)) return -1;
+        decoded[used++] = (char)byte;
+    }
+    if (used == 0) return -1;
+    decoded[used] = '\0';
+    utf8 = g_convert(decoded, (gssize)used, "UTF-8", charset,
+                     &bytes_read, &bytes_written, &conversion_error);
+    if (conversion_error != NULL) g_error_free(conversion_error);
+    if (utf8 == NULL || bytes_read != used || bytes_written >= capacity) {
+        g_free(utf8);
+        return -1;
+    }
+    memcpy(output, utf8, bytes_written);
+    output[bytes_written] = '\0';
+    g_free(utf8);
+    return 0;
+}
+
+static int decode_rfc2231_segments(const char *header, const char *base_name,
+                                   char *output, size_t capacity)
+{
+    char joined[512] = {0};
+    char key[64], part[512];
+    size_t used = 0;
+    unsigned segments = 0;
+    if (header == NULL || base_name == NULL) return 0;
+    for (unsigned index = 0; index < 16; ++index) {
+        int key_length = snprintf(key, sizeof(key), "%s*%u*", base_name, index);
+        if (key_length < 0 || (size_t)key_length >= sizeof(key)) return -1;
+        int result = mime_parameter_value(header, key, part, sizeof(part));
+        if (result != 1) {
+            if (index == 0) return 0;
+            key_length = snprintf(key, sizeof(key), "%s*%u", base_name, index);
+            if (key_length < 0 || (size_t)key_length >= sizeof(key)) return -1;
+            if (mime_parameter_value(header, key, part, sizeof(part)) == 1) return -1;
+            for (unsigned later = index + 1; later < 16; ++later) {
+                key_length = snprintf(key, sizeof(key), "%s*%u*", base_name, later);
+                if (key_length < 0 || (size_t)key_length >= sizeof(key)) return -1;
+                if (mime_parameter_value(header, key, part, sizeof(part)) == 1) return -1;
+            }
+            break;
+        }
+        size_t part_length = strlen(part);
+        if (part_length >= sizeof(joined) - used) return -1;
+        memcpy(joined + used, part, part_length);
+        used += part_length;
+        joined[used] = '\0';
+        segments++;
+    }
+    if (segments == 0) return 0;
+    int key_length = snprintf(key, sizeof(key), "%s*16*", base_name);
+    if (key_length < 0 || (size_t)key_length >= sizeof(key)) return -1;
+    if (mime_parameter_value(header, key, part, sizeof(part)) == 1) return -1;
+    return decode_rfc2231_value(joined, output, capacity) == 0 ? 1 : -1;
+}
+
+int network_decode_mime_filename(const char *content_disposition,
+                                 const char *content_type,
+                                 char *output, size_t capacity)
+{
+    char value[512];
+    int result;
+    if (output == NULL || capacity == 0) return -1;
+    output[0] = '\0';
+    result = mime_parameter_value(content_disposition, "filename*", value, sizeof(value));
+    if (result == 1 && decode_rfc2231_value(value, output, capacity) == 0) return 1;
+    result = decode_rfc2231_segments(content_disposition, "filename", output, capacity);
+    if (result == 1) return 1;
+    result = mime_parameter_value(content_disposition, "filename", value, sizeof(value));
+    if (result == 1) goto plain_value;
+    result = mime_parameter_value(content_type, "name*", value, sizeof(value));
+    if (result == 1 && decode_rfc2231_value(value, output, capacity) == 0) return 1;
+    result = decode_rfc2231_segments(content_type, "name", output, capacity);
+    if (result == 1) return 1;
+    result = mime_parameter_value(content_type, "name", value, sizeof(value));
+    if (result != 1) return 0;
+plain_value:
+    if (strlen(value) >= capacity) return -1;
+    (void)snprintf(output, capacity, "%s", value);
+    return 1;
 }
 
 static int write_attachment_file(const char *directory, unsigned long uid, const char *name,
@@ -984,19 +1215,9 @@ static int save_mime_attachments(const char *headers, size_t header_length,
         }
         return 0;
     }
-    const char *parameter = strcasestr(disposition, "filename=");
-    if (parameter == NULL) parameter = strcasestr(content_type, "name=");
-    if (parameter == NULL) return 0;
-    parameter = strchr(parameter, '=') + 1;
-    while (*parameter == ' ' || *parameter == '\t') parameter++;
     char filename[256] = {0};
-    size_t filename_size = 0;
-    char quote = (*parameter == '"' || *parameter == '\'') ? *parameter++ : '\0';
-    while (parameter[filename_size] && filename_size + 1 < sizeof(filename) &&
-           (quote ? parameter[filename_size] != quote : parameter[filename_size] != ';' && parameter[filename_size] != ' '))
-        filename_size++;
-    if (filename_size == 0) return 0;
-    memcpy(filename, parameter, filename_size);
+    if (network_decode_mime_filename(disposition, content_type, filename, sizeof(filename)) != 1)
+        return 0;
     char decoded_filename[sizeof(filename)] = {0};
     decode_header_words(filename, decoded_filename, sizeof(decoded_filename));
     if (write_attachment_file(directory, uid, decoded_filename, encoding, payload, payload_length,
@@ -1134,12 +1355,14 @@ eml_fail:
     return -1;
 }
 
-int network_imap_fetch_mailbox_cached(const Account *account, const char *username, const char *secret,
+int network_imap_fetch_mailbox_cached_cancelable(const Account *account, const char *username,
+                              const char *secret,
                               int oauth2, const char *mailbox, const MailMessage *cached_messages,
                               size_t cached_count, unsigned long cached_uidvalidity,
                               MailMessage *messages, size_t capacity,
                               size_t *message_count, unsigned long *uidvalidity,
-                              char *error, size_t error_size)
+                              char *error, size_t error_size,
+                              atomic_bool *cancel_requested)
 {
     unsigned long uids[MAILCLI_INBOX_LIMIT];
     int uid_categories[MAILCLI_INBOX_LIMIT];
@@ -1152,6 +1375,11 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
     char fetch_errors[MAILCLI_INBOX_LIMIT][CURL_ERROR_SIZE] = {{0}};
     int fetch_done[MAILCLI_INBOX_LIMIT] = {0};
     int fetch_cached[MAILCLI_INBOX_LIMIT] = {0};
+    unsigned char cached_read[MAILCLI_INBOX_LIMIT] = {0};
+    unsigned char cached_starred[MAILCLI_INBOX_LIMIT] = {0};
+    unsigned char cached_flags_valid[MAILCLI_INBOX_LIMIT] = {0};
+    unsigned char cached_flags_requested[MAILCLI_INBOX_LIMIT] = {0};
+    size_t task_buffer_used = 0;
     MailBuffer response = {0};
     char url[512];
     CURLcode result;
@@ -1159,6 +1387,10 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
     if (uidvalidity) *uidvalidity = 0;
     if (error && error_size) error[0] = '\0';
     if (account == NULL || messages == NULL || message_count == NULL || uidvalidity == NULL || capacity == 0) return -1;
+    if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+        if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+        return -1;
+    }
     if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
     for (size_t i = 0; i < MAILCLI_INBOX_LIMIT; ++i) uid_categories[i] = MAIL_CATEGORY_UNKNOWN;
     if (cached_count > MAILCLI_INBOX_LIMIT) cached_count = MAILCLI_INBOX_LIMIT;
@@ -1168,6 +1400,7 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
     }
     curl = curl_easy_init();
     if (curl == NULL) { return -1; }
+    if (configure_curl_cancellation(curl, cancel_requested) != 0) goto fail;
     if (configure_mail_transfer(curl, account, username, secret, oauth2, mailbox,
                                 url, sizeof(url), error, error_size) != 0) goto fail;
     (void)curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 7L);
@@ -1186,6 +1419,10 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
     (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, status_command);
     (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     result = curl_easy_perform(curl);
+    if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+        if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+        goto fail;
+    }
     if (result != CURLE_OK || response.failed || response.data == NULL) {
         if (error && error_size) (void)snprintf(error, error_size, "IMAP STATUS: %s", curl_easy_strerror(result));
         goto fail;
@@ -1225,6 +1462,10 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
             (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, search_command);
             (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
             result = curl_easy_perform(curl);
+            if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+                if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+                goto fail;
+            }
             if (result != CURLE_OK || response.failed) goto fail;
             const char *search = response.data ? strstr(response.data, "* SEARCH") : NULL;
             if (search == NULL) gmail_search_supported = 0;
@@ -1264,6 +1505,10 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
         (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "UID SEARCH UNDELETED");
         (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
         result = curl_easy_perform(curl);
+        if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+            if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+            goto fail;
+        }
         if (result != CURLE_OK) {
             if (error && error_size && !error[0]) (void)snprintf(error, error_size, "IMAP SEARCH: %s", curl_easy_strerror(result));
             goto fail;
@@ -1298,11 +1543,98 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
         curl_easy_cleanup(curl);
             return 0;
     }
+    if (cached_messages != NULL && cached_uidvalidity == parsed_validity && cached_count > 0) {
+        char uid_set[4096] = {0};
+        size_t uid_set_length = 0;
+        for (size_t i = 0; i < uid_count; ++i) {
+            unsigned long uid = uids[i];
+            for (size_t j = 0; j < cached_count; ++j) {
+                if (cached_messages[j].uid == uid) {
+                    cached_flags_requested[j] = 1;
+                    break;
+                }
+            }
+            int found = 0;
+            for (size_t j = 0; j < cached_count; ++j)
+                if (cached_messages[j].uid == uid) { found = 1; break; }
+            if (!found) continue;
+            int written = snprintf(uid_set + uid_set_length, sizeof(uid_set) - uid_set_length,
+                "%s%lu", uid_set_length ? "," : "", uid);
+            if (written < 0 || (size_t)written >= sizeof(uid_set) - uid_set_length) {
+                if (error && error_size) (void)snprintf(error, error_size, "Lista UID excedeu o limite interno.");
+                goto fail;
+            }
+            uid_set_length += (size_t)written;
+        }
+        if (uid_set_length > 0) {
+            char flags_command[4200];
+            int written = snprintf(flags_command, sizeof(flags_command),
+                "UID FETCH %s (UID FLAGS)", uid_set);
+            if (written < 0 || (size_t)written >= sizeof(flags_command) ||
+                configure_mail_transfer(curl, account, username, secret, oauth2,
+                    mailbox, url, sizeof(url), error, error_size) != 0 ||
+                curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK ||
+                curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, flags_command) != CURLE_OK ||
+                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK) goto fail;
+            result = curl_easy_perform(curl);
+            if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+                if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+                goto fail;
+            }
+            if (result != CURLE_OK || response.failed || response.data == NULL) {
+                if (error && error_size) (void)snprintf(error, error_size,
+                    "IMAP FETCH FLAGS: %s", response.failed ? "resposta excedeu o limite" : curl_easy_strerror(result));
+                goto fail;
+            }
+            const char *line = response.data;
+            while (*line != '\0') {
+                const char *line_end = strchr(line, '\n');
+                if (line_end == NULL) line_end = line + strlen(line);
+                char line_buffer[512];
+                size_t line_length = (size_t)(line_end - line);
+                if (line_length < sizeof(line_buffer)) {
+                    memcpy(line_buffer, line, line_length);
+                    line_buffer[line_length] = '\0';
+                    unsigned long uid = 0;
+                    int is_read = 0, is_starred = 0;
+                    if (network_parse_imap_fetch_flags(line_buffer, &uid, &is_read, &is_starred) == 1) {
+                        for (size_t j = 0; j < cached_count; ++j) {
+                            if (cached_messages[j].uid != uid) continue;
+                            cached_read[j] = (unsigned char)is_read;
+                            cached_starred[j] = (unsigned char)is_starred;
+                            cached_flags_valid[j] = 1;
+                            break;
+                        }
+                    }
+                }
+                line = *line_end ? line_end + 1 : line_end;
+            }
+            for (size_t j = 0; j < cached_count; ++j) {
+                if (cached_flags_requested[j] && !cached_flags_valid[j]) {
+                    if (error && error_size) (void)snprintf(error, error_size,
+                        "Resposta IMAP FLAGS incompleta para UID %lu.", cached_messages[j].uid);
+                    goto fail;
+                }
+            }
+            free(response.data);
+            response = (MailBuffer){0};
+        }
+    }
     multi = curl_multi_init();
     if (multi == NULL) goto fail;
-    (void)curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, 8L);
-    (void)curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, 8L);
-    for (size_t index = 0; index < uid_count; index++) {
+    (void)curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
+        (long)MAIL_SYNC_FETCH_BATCH_SIZE);
+    (void)curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS,
+        (long)MAIL_SYNC_FETCH_BATCH_SIZE);
+    for (size_t batch_start = 0; batch_start < uid_count;
+         batch_start += MAIL_SYNC_FETCH_BATCH_SIZE) {
+      if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+          if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+          goto fail;
+      }
+      size_t batch_end = batch_start + MAIL_SYNC_FETCH_BATCH_SIZE;
+      if (batch_end > uid_count) batch_end = uid_count;
+      for (size_t index = batch_start; index < batch_end; index++) {
         char fetch_url[512];
         char fetch_command[128];
         unsigned long uid = uids[uid_count - index - 1];
@@ -1319,6 +1651,13 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
         }
         if (cached != NULL) {
             messages[index] = *cached;
+            for (size_t old_index = 0; old_index < cached_count; ++old_index) {
+                if (cached_messages[old_index].uid == uid && cached_flags_valid[old_index]) {
+                    network_apply_remote_flags(&messages[index], 1,
+                        cached_read[old_index], cached_starred[old_index]);
+                    break;
+                }
+            }
             if (uid_categories[uid_count - index - 1] >= MAIL_CATEGORY_PRIMARY)
                 messages[index].category = (MailCategory)uid_categories[uid_count - index - 1];
             fetch_done[index] = 1;
@@ -1327,6 +1666,11 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
         }
         fetch_handles[index] = curl_easy_init();
         if (fetch_handles[index] == NULL) goto fail;
+        if (configure_curl_cancellation(fetch_handles[index], cancel_requested) != 0)
+            goto fail;
+        fetch_responses[index].limit = MAIL_SYNC_RESPONSE_LIMIT;
+        fetch_responses[index].budget_used = &task_buffer_used;
+        fetch_responses[index].budget_limit = MAIL_SYNC_BUFFER_BUDGET;
         if (configure_mail_transfer(fetch_handles[index], account, username, secret,
                 oauth2, mailbox, fetch_url, sizeof(fetch_url), error, error_size) != 0)
             goto fail;
@@ -1343,36 +1687,40 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
             curl_easy_setopt(fetch_handles[index], CURLOPT_PRIVATE, &fetch_responses[index]) != CURLE_OK ||
             curl_multi_add_handle(multi, fetch_handles[index]) != CURLM_OK)
             goto fail;
-    }
-    int running = 0;
-    CURLMcode multi_result;
-    size_t pending = 0;
-    for (size_t index = 0; index < uid_count; ++index)
-        if (fetch_handles[index] != NULL) pending++;
-    if (pending > 0) {
+      }
+      int running = 0;
+      CURLMcode multi_result;
+      size_t pending = 0;
+      for (size_t index = batch_start; index < batch_end; ++index)
+          if (fetch_handles[index] != NULL) pending++;
+      if (pending > 0) {
         do {
             multi_result = curl_multi_perform(multi, &running);
             if (multi_result != CURLM_OK) goto fail;
             if (running > 0 && curl_multi_wait(multi, NULL, 0, 1000, NULL) != CURLM_OK)
                 goto fail;
         } while (running > 0);
-    }
-    int remaining = 0;
-    CURLMsg *message;
-    while ((message = curl_multi_info_read(multi, &remaining)) != NULL) {
+      }
+      if (cancel_requested != NULL && atomic_load(cancel_requested)) {
+          if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+          goto fail;
+      }
+      int remaining = 0;
+      CURLMsg *message;
+      while ((message = curl_multi_info_read(multi, &remaining)) != NULL) {
         if (message->msg != CURLMSG_DONE) continue;
         MailBuffer *completed = NULL;
         if (curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &completed) != CURLE_OK)
             continue;
-        for (size_t index = 0; index < uid_count; ++index) {
+        for (size_t index = batch_start; index < batch_end; ++index) {
             if (completed == &fetch_responses[index]) {
                 fetch_results[index] = message->data.result;
                 fetch_done[index] = 1;
                 break;
             }
         }
-    }
-    for (size_t index = 0; index < uid_count; index++) {
+      }
+      for (size_t index = batch_start; index < batch_end; index++) {
         unsigned long uid = uids[uid_count - index - 1];
         if (!network_imap_fetch_item_valid(fetch_done[index],
                 fetch_results[index] == CURLE_OK, fetch_cached[index],
@@ -1386,38 +1734,43 @@ int network_imap_fetch_mailbox_cached(const Account *account, const char *userna
                     if (cached_messages[old_index].uid == uid) { old = &cached_messages[old_index]; break; }
             if (old != NULL) {
                 messages[*message_count] = *old;
+                for (size_t old_index = 0; old_index < cached_count; ++old_index) {
+                    if (cached_messages[old_index].uid != uid) continue;
+                    network_apply_remote_flags(&messages[*message_count],
+                        cached_flags_valid[old_index], cached_read[old_index],
+                        cached_starred[old_index]);
+                    break;
+                }
                 if (uid_categories[uid_count - index - 1] >= MAIL_CATEGORY_PRIMARY)
                     messages[*message_count].category = (MailCategory)uid_categories[uid_count - index - 1];
                 (*message_count)++;
             }
-            free(fetch_responses[index].data);
-            fetch_responses[index] = (MailBuffer){0};
-            continue;
-        }
-        size_t output_index = *message_count;
-        if (!fetch_cached[index]) {
+            free_mail_buffer(&fetch_responses[index]);
+        } else {
+          size_t output_index = *message_count;
+          if (!fetch_cached[index]) {
             parse_message(uid, fetch_responses[index].data, &messages[output_index],
                 account->provider == MAIL_PROVIDER_GMAIL);
             if (uid_categories[uid_count - index - 1] >= MAIL_CATEGORY_PRIMARY)
                 messages[output_index].category = (MailCategory)uid_categories[uid_count - index - 1];
-            free(fetch_responses[index].data);
-            fetch_responses[index] = (MailBuffer){0};
-        } else messages[output_index] = messages[index];
-        (*message_count)++;
-    }
-    if (*message_count == 0 && uid_count > 0) goto fail;
-    for (size_t index = 0; index < uid_count; index++) {
+            free_mail_buffer(&fetch_responses[index]);
+          } else messages[output_index] = messages[index];
+          (*message_count)++;
+        }
         if (fetch_handles[index] != NULL) {
             (void)curl_multi_remove_handle(multi, fetch_handles[index]);
             curl_easy_cleanup(fetch_handles[index]);
+            fetch_handles[index] = NULL;
         }
+      }
     }
+    if (*message_count == 0 && uid_count > 0) goto fail;
     curl_multi_cleanup(multi);
     curl_easy_cleanup(curl);
     return 0;
 fail:
     for (size_t index = 0; index < MAILCLI_INBOX_LIMIT; index++) {
-        free(fetch_responses[index].data);
+        free_mail_buffer(&fetch_responses[index]);
         if (fetch_handles[index] != NULL) {
             if (multi != NULL) (void)curl_multi_remove_handle(multi, fetch_handles[index]);
             curl_easy_cleanup(fetch_handles[index]);
@@ -1429,6 +1782,18 @@ fail:
     *message_count = 0;
     *uidvalidity = 0;
     return -1;
+}
+
+int network_imap_fetch_mailbox_cached(const Account *account, const char *username,
+                              const char *secret, int oauth2, const char *mailbox,
+                              const MailMessage *cached_messages, size_t cached_count,
+                              unsigned long cached_uidvalidity, MailMessage *messages,
+                              size_t capacity, size_t *message_count,
+                              unsigned long *uidvalidity, char *error, size_t error_size)
+{
+    return network_imap_fetch_mailbox_cached_cancelable(account, username, secret, oauth2,
+        mailbox, cached_messages, cached_count, cached_uidvalidity, messages, capacity,
+        message_count, uidvalidity, error, error_size, NULL);
 }
 
 int network_imap_fetch_message(const Account *account, const char *username, const char *secret,
