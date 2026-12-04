@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recepción-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envío-SMTP-0B7285)
-![Versión](https://img.shields.io/badge/versión-1.5-2F9E44)
+![Versión](https://img.shields.io/badge/versión-1.6-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ El programa se conecta a servidores IMAP y SMTP, mantiene una caché local para 
 | Interfaz | Uso con teclado y ratón, varias cuentas, actualización en segundo plano y atajos configurables. |
 | Idiomas | Inglés (`en_US`), portugués (`pt_BR`) y español (`es_ES`) en CLI y TUI. |
 
-MailCLI 1.5 mejora la sincronización de las marcas de lectura y seguimiento en caché, y conserva las marcas remotas válidas si falla una descarga posterior de encabezados. Consulta [proveedores y limitaciones](docs/PROVEDORES.md) para ver la compatibilidad de autenticación. Proton Mail mediante Bridge y OAuth para Yahoo/AOL y Zoho no están integrados.
+MailCLI 1.6 añade pruebas de rechazo de respuestas IMAP que superan el límite y de agotamiento del presupuesto de buffers, además de las mejoras de consistencia de marcas en caché de la versión 1.5. Consulta [proveedores y limitaciones](docs/PROVEDORES.md) para ver la compatibilidad de autenticación. Proton Mail mediante Bridge y OAuth para Yahoo/AOL y Zoho no están integrados.
 
 ## Estructura del proyecto
 

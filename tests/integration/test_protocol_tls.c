@@ -30,6 +30,7 @@ typedef struct {
     int sync_mode;
     int remote_read;
     int remote_starred;
+    int oversized_flags;
     const char *certificate_path;
     const char *key_path;
 } TestServer;
@@ -110,6 +111,19 @@ static void imap_serve(SSL *ssl, const TestServer *server)
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "UID FETCH ") != NULL &&
                    strstr(line, "(UID FLAGS)") != NULL) {
+            if (server->oversized_flags) {
+                static const char prefix[] = "* 1 FETCH (UID 10 FLAGS (";
+                char *response = malloc(2U * 1024U * 1024U + 256U);
+                if (response == NULL) return;
+                size_t response_length = 2U * 1024U * 1024U + 128U;
+                memcpy(response, prefix, sizeof(prefix) - 1U);
+                memset(response + sizeof(prefix) - 1U, 'A',
+                    response_length - sizeof(prefix) + 1U);
+                response[response_length] = '\0';
+                (void)ssl_write_all(ssl, response);
+                free(response);
+                return;
+            }
             char response[192];
             (void)snprintf(response, sizeof(response),
                 "* 1 FETCH (UID 10 FLAGS (%s%s))\r\n%s OK flags complete\r\n",
@@ -236,6 +250,7 @@ static void create_test_certificate(const char *certificate_path, const char *ke
 static int start_server(TestServer *server, TestProtocol protocol, int reject_auth,
                         int disconnect_after_greeting, int malformed_greeting,
                         int sync_mode, int remote_read, int remote_starred,
+                        int oversized_flags,
                         const char *certificate_path, const char *key_path,
                         pthread_t *thread)
 {
@@ -272,6 +287,7 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
     server->sync_mode = sync_mode;
     server->remote_read = remote_read;
     server->remote_starred = remote_starred;
+    server->oversized_flags = oversized_flags;
     server->certificate_path = certificate_path;
     server->key_path = key_path;
     assert(pthread_create(thread, NULL, test_server_run, server) == 0);
@@ -283,7 +299,7 @@ static void run_auth_case(TestProtocol protocol, int reject_auth, int trust_cert
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, reject_auth, 0, 0, 0, 0, 0,
+    if (start_server(&server, protocol, reject_auth, 0, 0, 0, 0, 0, 0,
             certificate_path, key_path, &thread) != 0) return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
         "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
@@ -304,7 +320,7 @@ static void run_disconnect_case(TestProtocol protocol, const char *certificate_p
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, 0, 1, 0, 0, 0, 0,
+    if (start_server(&server, protocol, 0, 1, 0, 0, 0, 0, 0,
             certificate_path, key_path, &thread) != 0)
         return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
@@ -325,7 +341,7 @@ static void run_malformed_greeting_case(TestProtocol protocol,
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, 0, 0, 1, 0, 0, 0,
+    if (start_server(&server, protocol, 0, 0, 1, 0, 0, 0, 0,
             certificate_path, key_path, &thread) != 0) return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
         "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
@@ -344,7 +360,7 @@ static void run_sync_flags_case(int remote_read, int remote_starred,
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, remote_read, remote_starred,
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, remote_read, remote_starred, 0,
             certificate_path, key_path, &thread) != 0) return;
 
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
@@ -368,6 +384,30 @@ static void run_sync_flags_case(int remote_read, int remote_starred,
     assert(messages[0].is_read == remote_read && messages[0].is_starred == remote_starred);
 }
 
+static void run_oversized_flags_response_case(const char *certificate_path,
+                                               const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, 0, 0, 1,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    MailMessage cached[1] = {{0}}, messages[1] = {{0}};
+    cached[0].uid = 10;
+    size_t count = 42;
+    unsigned long uidvalidity = 42;
+    char error[256] = {0};
+    int result = network_imap_fetch_mailbox_cached(&account, "test-user", "test-password",
+        0, "INBOX", cached, 1, 4242, messages, 1, &count, &uidvalidity,
+        error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result != 0 && count == 0 && uidvalidity == 0);
+    assert(strstr(error, "FETCH FLAGS") != NULL);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/mailcli-protocol-test-XXXXXX";
@@ -389,6 +429,7 @@ int main(void)
     run_sync_flags_case(1, 1, certificate_path, key_path);
     run_sync_flags_case(0, 0, certificate_path, key_path);
     run_sync_flags_case(1, 0, certificate_path, key_path);
+    run_oversized_flags_response_case(certificate_path, key_path);
     if (loopback_unavailable) {
         (void)unlink(certificate_path);
         (void)unlink(key_path);

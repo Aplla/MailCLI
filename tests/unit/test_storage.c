@@ -19,6 +19,7 @@ void test_network_mime_imap_wrapper(void);
 void test_network_imap_fetch_flags_parser(void);
 void test_network_apply_remote_flags(void);
 void test_network_sync_cancel_before_connect(void);
+void test_network_mail_buffer_limits(void);
 void test_network_mime_fixtures(void);
 void test_network_mime_filename_parameters(void);
 
@@ -101,6 +102,7 @@ int main(void)
     test_network_imap_fetch_flags_parser();
     test_network_apply_remote_flags();
     test_network_sync_cancel_before_connect();
+    test_network_mail_buffer_limits();
     test_network_mime_fixtures();
     test_network_mime_filename_parameters();
     test_v2_schema_migration();

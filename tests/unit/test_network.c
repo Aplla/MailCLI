@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+int network_test_mail_buffer_two_writes(size_t response_limit, size_t budget_limit,
+                                        size_t first_size, size_t second_size,
+                                        size_t *budget_used, int *failed);
+
 void test_network_imap_fetch_flags_parser(void)
 {
     unsigned long uid = 0;
@@ -45,6 +49,18 @@ void test_network_sync_cancel_before_connect(void)
         error, sizeof(error), &cancel_requested) == -1);
     assert(count == 0 && uidvalidity == 0);
     assert(strstr(error, "cancelada") != NULL);
+}
+
+void test_network_mail_buffer_limits(void)
+{
+    size_t budget_used = 0;
+    int failed = 0;
+    assert(network_test_mail_buffer_two_writes(16, 8192, 12, 8,
+        &budget_used, &failed) == 0);
+    assert(failed && budget_used == 4096);
+    assert(network_test_mail_buffer_two_writes(20000, 8192, 4096, 4096,
+        &budget_used, &failed) == 0);
+    assert(failed && budget_used == 8192);
 }
 
 static size_t read_fixture(const char *path, char **content)

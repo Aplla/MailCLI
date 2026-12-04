@@ -39,7 +39,7 @@ release: clean $(TARGET)
 
 $(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c include/storage.h include/provider.h include/network.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c $(LDLIBS)
 
 $(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c include/cli.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
 	@mkdir -p $(dir $@)

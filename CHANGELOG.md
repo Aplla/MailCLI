@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6
+
+- Add unit coverage for IMAP response-size limits and shared buffer-budget rejection.
+- Add a simulated oversized `FETCH FLAGS` response that must fail without returning partial messages.
+
 ## 1.5
 
 - Keep remotely refreshed read/starred flags when a later cached-message header fetch fails.

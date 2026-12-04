@@ -214,6 +214,33 @@ static size_t collect_mail(char *data, size_t size, size_t count, void *context)
     return amount;
 }
 
+#ifdef MAILCLI_TESTING
+int network_test_mail_buffer_two_writes(size_t response_limit, size_t budget_limit,
+                                        size_t first_size, size_t second_size,
+                                        size_t *budget_used, int *failed)
+{
+    size_t internal_budget_used = 0;
+    MailBuffer buffer = {.limit = response_limit, .budget_used = &internal_budget_used,
+                         .budget_limit = budget_limit};
+    const size_t chunks[] = {first_size, second_size};
+    if (budget_used == NULL || failed == NULL) return -1;
+    *budget_used = 0;
+    *failed = 0;
+    for (size_t index = 0; index < sizeof(chunks) / sizeof(chunks[0]); ++index) {
+        char *chunk = malloc(chunks[index] ? chunks[index] : 1U);
+        if (chunk == NULL) { free_mail_buffer(&buffer); return -1; }
+        memset(chunk, 'x', chunks[index]);
+        size_t written = collect_mail(chunk, 1, chunks[index], &buffer);
+        free(chunk);
+        if (written != chunks[index]) break;
+    }
+    *budget_used = internal_budget_used;
+    *failed = buffer.failed;
+    free_mail_buffer(&buffer);
+    return 0;
+}
+#endif
+
 static int configure_mail_transfer(CURL *curl, const Account *account,
                                    const char *username, const char *secret,
                                    int oauth2, const char *mailbox, char *url, size_t url_capacity,
