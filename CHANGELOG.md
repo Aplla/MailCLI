@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7
+
+- Bound MIME multipart boundary and separator searches to the supplied payload lengths, including attachment parsing.
+- Add valid and malformed MIME fixture coverage using buffers without NUL terminators.
+- Reject HTML conversion lengths that cannot be represented by GLib's signed length parameter.
+
 ## 1.6
 
 - Add unit coverage for IMAP response-size limits and shared buffer-budget rejection.

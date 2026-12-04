@@ -584,7 +584,7 @@ size_t network_html_to_text(const char *html, size_t length, char *output, size_
 {
     size_t used = 0;
     int pending_space = 0;
-    if (output == NULL || capacity == 0) return 0;
+    if (output == NULL || capacity == 0 || length > (size_t)G_MAXSSIZE) return 0;
     output[0] = '\0';
     if (html == NULL) return 0;
     for (size_t i = 0; i < length && used + 1 < capacity;) {
@@ -668,6 +668,14 @@ size_t network_html_to_text(const char *html, size_t length, char *output, size_
     return used;
 }
 
+static const char *find_mime_bytes(const char *data, size_t data_length,
+                                   const char *needle, size_t needle_length)
+{
+    if (data == NULL || needle == NULL || needle_length == 0 || needle_length > data_length)
+        return NULL;
+    return memmem(data, data_length, needle, needle_length);
+}
+
 static int extract_mime_part(const char *headers, size_t header_length,
                              const char *payload, size_t payload_length,
                              char *output, size_t capacity, unsigned depth, int html_part)
@@ -693,30 +701,36 @@ static int extract_mime_part(const char *headers, size_t header_length,
             if (n > 0) {
                 delimiter[0] = '-'; delimiter[1] = '-';
                 memcpy(delimiter + 2, boundary, n); delimiter[n + 2] = '\0';
+                size_t delimiter_length = n + 2;
                 const char *part = payload;
                 const char *payload_end = payload + payload_length;
                 while (part < payload_end) {
-                    const char *start = strstr(part, delimiter);
-                    if (start == NULL || start >= payload_end) break;
-                    start += n + 2;
-                    if (start[0] == '-' && start[1] == '-') break;
-                    if (start[0] == '\r' && start[1] == '\n') start += 2;
-                    else if (start[0] == '\n') start++;
-                    const char *next = strstr(start, delimiter);
-                    if (next == NULL || next > payload_end) break;
-                    size_t part_length = (size_t)(next - start);
-                    const char *split = strstr(start, "\r\n\r\n");
+                    const char *start = find_mime_bytes(part,
+                        (size_t)(payload_end - part), delimiter, delimiter_length);
+                    if (start == NULL) break;
+                    start += delimiter_length;
+                    size_t remaining = (size_t)(payload_end - start);
+                    if (remaining >= 2 && start[0] == '-' && start[1] == '-') break;
+                    if (remaining >= 2 && start[0] == '\r' && start[1] == '\n') start += 2;
+                    else if (remaining >= 1 && start[0] == '\n') start++;
+                    const char *next = find_mime_bytes(start,
+                        (size_t)(payload_end - start), delimiter, delimiter_length);
+                    if (next == NULL) break;
+                    const char *split = find_mime_bytes(start, (size_t)(next - start),
+                        "\r\n\r\n", 4);
                     size_t split_size = 4;
-                    if (split == NULL || split >= next) { split = strstr(start, "\n\n"); split_size = 2; }
-                    if (split != NULL && split < next) {
+                    if (split == NULL) {
+                        split = find_mime_bytes(start, (size_t)(next - start), "\n\n", 2);
+                        split_size = 2;
+                    }
+                    if (split != NULL) {
                         size_t part_header_length = (size_t)(split - start);
                         const char *part_body = split + split_size;
                         size_t part_body_length = (size_t)(next - part_body);
                         if (extract_mime_part(start, part_header_length, part_body,
                                 part_body_length, output, capacity, depth + 1, html_part)) return 1;
                     }
-                    part = next + n + 2;
-                    (void)part_length;
+                    part = next + delimiter_length;
                 }
             }
         }
@@ -974,10 +988,10 @@ size_t network_extract_text_body(const char *raw, size_t raw_length,
     size_t body_length;
     if (output == NULL || capacity == 0) return 0;
     output[0] = '\0';
-    if (raw == NULL) return 0;
-    separator = g_strstr_len(raw, (gssize)raw_length, "\r\n\r\n");
+    if (raw == NULL || raw_length > (size_t)G_MAXSSIZE) return 0;
+    separator = find_mime_bytes(raw, raw_length, "\r\n\r\n", 4);
     if (separator == NULL) {
-        separator = g_strstr_len(raw, (gssize)raw_length, "\n\n");
+        separator = find_mime_bytes(raw, raw_length, "\n\n", 2);
         separator_size = 2;
     }
     if (separator == NULL) return 0;
@@ -986,7 +1000,7 @@ size_t network_extract_text_body(const char *raw, size_t raw_length,
     body_length = raw_length - header_length - separator_size;
     const char *first_line_end = memchr(raw, '\n', raw_length);
     if (first_line_end != NULL && first_line_end - raw < 256 &&
-        strcasestr(raw, " FETCH ") != NULL &&
+        find_mime_bytes(raw, (size_t)(first_line_end - raw), " FETCH ", 7) != NULL &&
         memchr(raw, '{', (size_t)(first_line_end - raw)) != NULL &&
         body_length >= 3 && body[body_length - 3] == ')' &&
         body[body_length - 2] == '\r' && body[body_length - 1] == '\n')
@@ -1216,21 +1230,29 @@ static int save_mime_attachments(const char *headers, size_t header_length,
         delimiter[0] = '-'; delimiter[1] = '-';
         memcpy(delimiter + 2, boundary, boundary_length);
         delimiter[boundary_length + 2] = '\0';
+        size_t delimiter_length = boundary_length + 2;
         const char *part = payload;
         const char *payload_end = payload + payload_length;
         while (part < payload_end && *count < capacity) {
-            const char *start = strstr(part, delimiter);
-            if (start == NULL || start >= payload_end) break;
-            start += boundary_length + 2;
-            if (start + 1 < payload_end && start[0] == '-' && start[1] == '-') break;
-            if (start + 1 < payload_end && start[0] == '\r' && start[1] == '\n') start += 2;
-            else if (start < payload_end && *start == '\n') start++;
-            const char *next = strstr(start, delimiter);
-            if (next == NULL || next > payload_end) break;
-            const char *split = strstr(start, "\r\n\r\n");
+            const char *start = find_mime_bytes(part,
+                (size_t)(payload_end - part), delimiter, delimiter_length);
+            if (start == NULL) break;
+            start += delimiter_length;
+            size_t remaining = (size_t)(payload_end - start);
+            if (remaining >= 2 && start[0] == '-' && start[1] == '-') break;
+            if (remaining >= 2 && start[0] == '\r' && start[1] == '\n') start += 2;
+            else if (remaining >= 1 && start[0] == '\n') start++;
+            const char *next = find_mime_bytes(start,
+                (size_t)(payload_end - start), delimiter, delimiter_length);
+            if (next == NULL) break;
+            const char *split = find_mime_bytes(start, (size_t)(next - start),
+                "\r\n\r\n", 4);
             size_t separator_size = 4;
-            if (split == NULL || split >= next) { split = strstr(start, "\n\n"); separator_size = 2; }
-            if (split != NULL && split < next) {
+            if (split == NULL) {
+                split = find_mime_bytes(start, (size_t)(next - start), "\n\n", 2);
+                separator_size = 2;
+            }
+            if (split != NULL) {
                 const char *part_body = split + separator_size;
                 size_t part_headers = (size_t)(split - start);
                 size_t part_body_size = (size_t)(next - part_body);
@@ -1238,7 +1260,7 @@ static int save_mime_attachments(const char *headers, size_t header_length,
                 (void)save_mime_attachments(start, part_headers, part_body, part_body_size,
                     directory, uid, filenames, capacity, count, depth + 1);
             }
-            part = next + boundary_length + 2;
+            part = next + delimiter_length;
         }
         return 0;
     }

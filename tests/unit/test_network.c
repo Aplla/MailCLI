@@ -86,10 +86,21 @@ void test_network_mime_fixtures(void)
     size_t raw_length = read_fixture("tests/fixtures/mime/nested-multipart.eml", &raw);
     assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
     assert(strcmp(output, "Hello from nested MIME.") == 0);
+    char *bounded_raw = malloc(raw_length);
+    assert(bounded_raw != NULL);
+    memcpy(bounded_raw, raw, raw_length);
+    assert(network_extract_text_body(bounded_raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "Hello from nested MIME.") == 0);
+    free(bounded_raw);
     free(raw);
 
     raw_length = read_fixture("tests/fixtures/mime/malformed-boundary.eml", &raw);
     assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) == 0);
+    bounded_raw = malloc(raw_length);
+    assert(bounded_raw != NULL);
+    memcpy(bounded_raw, raw, raw_length);
+    assert(network_extract_text_body(bounded_raw, raw_length, output, sizeof(output)) == 0);
+    free(bounded_raw);
     free(raw);
 
     raw_length = read_fixture("tests/fixtures/mime/quoted-printable.eml", &raw);
