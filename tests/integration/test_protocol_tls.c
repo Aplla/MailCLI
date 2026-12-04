@@ -27,6 +27,9 @@ typedef struct {
     int reject_auth;
     int disconnect_after_greeting;
     int malformed_greeting;
+    int sync_mode;
+    int remote_read;
+    int remote_starred;
     const char *certificate_path;
     const char *key_path;
 } TestServer;
@@ -95,6 +98,25 @@ static void imap_serve(SSL *ssl, const TestServer *server)
             char response[96];
             (void)snprintf(response, sizeof(response), "%s %s\r\n", tag,
                 server->reject_auth ? "NO authentication rejected" : "OK authenticated");
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode && strstr(line, "STATUS ") != NULL) {
+            char response[128];
+            (void)snprintf(response, sizeof(response),
+                "* STATUS \"INBOX\" (UIDVALIDITY 4242)\r\n%s OK status complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode && strstr(line, "UID SEARCH UNDELETED") != NULL) {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "* SEARCH 10\r\n%s OK search complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode && strstr(line, "UID FETCH ") != NULL &&
+                   strstr(line, "(UID FLAGS)") != NULL) {
+            char response[192];
+            (void)snprintf(response, sizeof(response),
+                "* 1 FETCH (UID 10 FLAGS (%s%s))\r\n%s OK flags complete\r\n",
+                server->remote_read ? "\\Seen" : "",
+                server->remote_starred
+                    ? (server->remote_read ? " \\Flagged" : "\\Flagged") : "",
+                tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (strstr(line, "NOOP") != NULL) {
             char response[96];
@@ -213,6 +235,7 @@ static void create_test_certificate(const char *certificate_path, const char *ke
 
 static int start_server(TestServer *server, TestProtocol protocol, int reject_auth,
                         int disconnect_after_greeting, int malformed_greeting,
+                        int sync_mode, int remote_read, int remote_starred,
                         const char *certificate_path, const char *key_path,
                         pthread_t *thread)
 {
@@ -246,6 +269,9 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
     server->reject_auth = reject_auth;
     server->disconnect_after_greeting = disconnect_after_greeting;
     server->malformed_greeting = malformed_greeting;
+    server->sync_mode = sync_mode;
+    server->remote_read = remote_read;
+    server->remote_starred = remote_starred;
     server->certificate_path = certificate_path;
     server->key_path = key_path;
     assert(pthread_create(thread, NULL, test_server_run, server) == 0);
@@ -257,7 +283,7 @@ static void run_auth_case(TestProtocol protocol, int reject_auth, int trust_cert
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, reject_auth, 0, 0,
+    if (start_server(&server, protocol, reject_auth, 0, 0, 0, 0, 0,
             certificate_path, key_path, &thread) != 0) return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
         "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
@@ -278,7 +304,7 @@ static void run_disconnect_case(TestProtocol protocol, const char *certificate_p
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, 0, 1, 0,
+    if (start_server(&server, protocol, 0, 1, 0, 0, 0, 0,
             certificate_path, key_path, &thread) != 0)
         return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
@@ -299,7 +325,7 @@ static void run_malformed_greeting_case(TestProtocol protocol,
 {
     TestServer server = {0};
     pthread_t thread;
-    if (start_server(&server, protocol, 0, 0, 1,
+    if (start_server(&server, protocol, 0, 0, 1, 0, 0, 0,
             certificate_path, key_path, &thread) != 0) return;
     Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
         "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
@@ -311,6 +337,35 @@ static void run_malformed_greeting_case(TestProtocol protocol,
         : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
     assert(pthread_join(thread, NULL) == 0);
     assert(result != 0);
+}
+
+static void run_sync_flags_case(int remote_read, int remote_starred,
+                                const char *certificate_path, const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, remote_read, remote_starred,
+            certificate_path, key_path, &thread) != 0) return;
+
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    MailMessage cached[1] = {{0}}, messages[1] = {{0}};
+    cached[0].uid = 10;
+    cached[0].is_read = !remote_read;
+    cached[0].is_starred = !remote_starred;
+    (void)snprintf(cached[0].subject, sizeof(cached[0].subject), "Cached message");
+    size_t count = 0;
+    unsigned long uidvalidity = 0;
+    char error[256] = {0};
+    int result = network_imap_fetch_mailbox_cached(&account, "test-user", "test-password",
+        0, "INBOX", cached, 1, 4242, messages, 1, &count, &uidvalidity,
+        error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result == 0 && count == 1 && uidvalidity == 4242);
+    assert(messages[0].uid == 10);
+    assert(messages[0].is_read == remote_read && messages[0].is_starred == remote_starred);
 }
 
 int main(void)
@@ -331,6 +386,9 @@ int main(void)
     run_disconnect_case(TEST_SMTP, certificate_path, key_path);
     run_malformed_greeting_case(TEST_IMAP, certificate_path, key_path);
     run_malformed_greeting_case(TEST_SMTP, certificate_path, key_path);
+    run_sync_flags_case(1, 1, certificate_path, key_path);
+    run_sync_flags_case(0, 0, certificate_path, key_path);
+    run_sync_flags_case(1, 0, certificate_path, key_path);
     if (loopback_unavailable) {
         (void)unlink(certificate_path);
         (void)unlink(key_path);

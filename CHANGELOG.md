@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5
+
+- Keep remotely refreshed read/starred flags when a later cached-message header fetch fails.
+- Add simulated IMAP coverage for read/unread and starred/unstarred flag refresh.
+
 ## 1.4
 
 - Added offline inbox access in the CLI and TUI.
