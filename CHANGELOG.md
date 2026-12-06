@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.7
+
+- Validate MIME boundary placement and Base64/quoted-printable data; reject unsupported transfer encodings instead of silently truncating or copying them.
+- Preserve binary attachment bytes, including embedded NUL and terminal CR/LF, and add simulated IMAP coverage for boundary-like payload data.
+- Add simulated IMAP/SMTP timeout and malformed-response tests while keeping production timeout values unchanged.
+- Document MIME support limits and the byte-level encrypted backup formats; add a synthetic PBKDF2 benchmark and record its reference measurement.
+
 ## 1.10.6
 
 - Exercise SMTP message delivery against the local TLS server, including successful delivery and explicit recipient/DATA rejection.

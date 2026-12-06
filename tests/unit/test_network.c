@@ -108,6 +108,11 @@ void test_network_mime_fixtures(void)
     assert(strcmp(output, "Primeira linha com espa\xc3\xa7o\nsegunda linha.\n") == 0);
     free(raw);
 
+    raw_length = read_fixture("tests/fixtures/mime/base64-text.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "Base64 fixture body.") == 0);
+    free(raw);
+
     raw_length = read_fixture("tests/fixtures/mime/html-only.eml", &raw);
     assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
     assert(strcmp(output, "Ol\xc3\xa1\nA & B") == 0);
@@ -280,6 +285,33 @@ void test_network_mime_text_decode(void)
     (void)network_extract_text_body(message, sizeof(message) - 1,
                                     output, sizeof(output));
     assert(strcmp(output, "Ol\xc3\xa1, a\xc3\xa7\xc3\xa3o correta.\n") == 0);
+}
+
+void test_network_mime_rejects_invalid_transfer_encoding(void)
+{
+    const char *messages[] = {
+        "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8?=",
+        "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nBad=QZ",
+        "Content-Type: text/plain\r\nContent-Transfer-Encoding: x-unknown\r\n\r\ntext"
+    };
+    char output[128];
+    for (size_t i = 0; i < sizeof(messages) / sizeof(messages[0]); ++i)
+        assert(network_extract_text_body(messages[i], strlen(messages[i]), output,
+            sizeof(output)) == 0);
+}
+
+void test_network_mime_boundary_must_start_a_line(void)
+{
+    const char message[] =
+        "Content-Type: multipart/alternative; boundary=real-boundary\r\n\r\n"
+        "--real-boundary\r\nContent-Type: text/plain\r\n\r\n"
+        "keep --real-boundaryX inside the text\r\n"
+        "--real-boundary\r\nContent-Type: text/plain\r\n\r\n"
+        "second part\r\n--real-boundary--\r\n";
+    char output[256];
+    assert(network_extract_text_body(message, sizeof(message) - 1, output,
+        sizeof(output)) > 0);
+    assert(strstr(output, "keep --real-boundaryX inside the text") != NULL);
 }
 
 void test_network_mime_large_body(void)

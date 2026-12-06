@@ -28,6 +28,8 @@ typedef struct {
     TestProtocol protocol;
     int reject_auth;
     int disconnect_after_greeting;
+    int stall_after_greeting;
+    int malformed_reply_after_greeting;
     int malformed_greeting;
     int sync_mode;
     int remote_read;
@@ -42,16 +44,25 @@ typedef struct {
 } TestServer;
 
 static int loopback_unavailable;
+static int next_stall_after_greeting;
+static int next_malformed_reply_after_greeting;
 
-static int ssl_write_all(SSL *ssl, const char *text)
+static int ssl_write_bytes(SSL *ssl, const void *data, size_t length)
 {
-    size_t length = strlen(text), offset = 0;
+    const char *bytes = data;
+    size_t offset = 0;
     while (offset < length) {
-        int amount = SSL_write(ssl, text + offset, (int)(length - offset));
+        int chunk = length - offset > 16384U ? 16384 : (int)(length - offset);
+        int amount = SSL_write(ssl, bytes + offset, chunk);
         if (amount <= 0) return -1;
         offset += (size_t)amount;
     }
     return 0;
+}
+
+static int ssl_write_all(SSL *ssl, const char *text)
+{
+    return ssl_write_bytes(ssl, text, strlen(text));
 }
 
 static int ssl_read_line(SSL *ssl, char *line, size_t capacity)
@@ -88,6 +99,15 @@ static void imap_serve(SSL *ssl, const TestServer *server)
         "Content-Transfer-Encoding: 7bit\r\n\r\n"
         "World\r\n"
         "--mailcli-test--\r\n";
+    static const unsigned char binary_attachment_message[] =
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/mixed; boundary=\"mailcli-test\"\r\n\r\n"
+        "--mailcli-test\r\n"
+        "Content-Type: application/octet-stream; name=\"binary.bin\"\r\n"
+        "Content-Disposition: attachment; filename=\"binary.bin\"\r\n"
+        "Content-Transfer-Encoding: 8bit\r\n\r\n"
+        "A\0B\r\n--mailcli-testX\r\nC\r\n\r\n"
+        "--mailcli-test--\r\n";
     char line[2048], tag[32];
     if (server->malformed_greeting) {
         (void)ssl_write_all(ssl, "not an IMAP greeting\r\n");
@@ -95,10 +115,15 @@ static void imap_serve(SSL *ssl, const TestServer *server)
     }
     if (ssl_write_all(ssl, "* OK local test server ready\r\n") != 0) return;
     if (server->disconnect_after_greeting) return;
+    if (server->stall_after_greeting) { sleep(3); return; }
     while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
         tag[0] = '\0';
         (void)sscanf(line, "%31s", tag);
         if (strstr(line, "CAPABILITY") != NULL) {
+            if (server->malformed_reply_after_greeting) {
+                (void)ssl_write_all(ssl, "malformed capability response\r\n");
+                return;
+            }
             if (ssl_write_all(ssl, "* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGIN\r\n") != 0) return;
             char response[96];
             (void)snprintf(response, sizeof(response), "%s OK capability complete\r\n", tag);
@@ -137,13 +162,17 @@ static void imap_serve(SSL *ssl, const TestServer *server)
             char response[96];
             (void)snprintf(response, sizeof(response), "* SEARCH 10\r\n%s OK search complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
-        } else if (server->sync_mode == 2 && strstr(line, "UID FETCH ") != NULL &&
+        } else if ((server->sync_mode == 2 || server->sync_mode == 3) && strstr(line, "UID FETCH ") != NULL &&
                    strstr(line, "BODY.PEEK[]") != NULL) {
             char response[128];
+            const unsigned char *message = server->sync_mode == 3
+                ? binary_attachment_message : (const unsigned char *)attachment_message;
+            size_t message_length = server->sync_mode == 3
+                ? sizeof(binary_attachment_message) - 1U : sizeof(attachment_message) - 1U;
             (void)snprintf(response, sizeof(response), "* 1 FETCH (UID 10 BODY[] {%zu}\r\n",
-                sizeof(attachment_message) - 1U);
+                message_length);
             if (ssl_write_all(ssl, response) != 0 ||
-                ssl_write_all(ssl, attachment_message) != 0) return;
+                ssl_write_bytes(ssl, message, message_length) != 0) return;
             (void)snprintf(response, sizeof(response), ")\r\n%s OK fetch complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "UID FETCH ") != NULL &&
@@ -195,8 +224,13 @@ static void smtp_serve(SSL *ssl, TestServer *server)
     }
     if (ssl_write_all(ssl, "220 localhost ESMTP ready\r\n") != 0) return;
     if (server->disconnect_after_greeting) return;
+    if (server->stall_after_greeting) { sleep(3); return; }
     while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
         if (strncasecmp(line, "EHLO ", 5) == 0 || strncasecmp(line, "HELO ", 5) == 0) {
+            if (server->malformed_reply_after_greeting) {
+                (void)ssl_write_all(ssl, "malformed EHLO response\r\n");
+                return;
+            }
             if (ssl_write_all(ssl, "250-localhost\r\n250 AUTH PLAIN LOGIN\r\n") != 0) return;
         } else if (strncasecmp(line, "AUTH PLAIN", 10) == 0) {
             const char *initial_response = line + 10;
@@ -348,6 +382,10 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
     server->protocol = protocol;
     server->reject_auth = reject_auth;
     server->disconnect_after_greeting = disconnect_after_greeting;
+    server->stall_after_greeting = next_stall_after_greeting;
+    next_stall_after_greeting = 0;
+    server->malformed_reply_after_greeting = next_malformed_reply_after_greeting;
+    next_malformed_reply_after_greeting = 0;
     server->malformed_greeting = malformed_greeting;
     server->sync_mode = sync_mode;
     server->remote_read = remote_read;
@@ -421,6 +459,46 @@ static void run_malformed_greeting_case(TestProtocol protocol,
         : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
     assert(pthread_join(thread, NULL) == 0);
     assert(result != 0);
+}
+
+static void run_timeout_case(TestProtocol protocol, const char *certificate_path,
+                             const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    next_stall_after_greeting = 1;
+    if (start_server(&server, protocol, 0, 0, 0, 0, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char error[256] = {0};
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
+        : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result != 0 && error[0] != '\0');
+}
+
+static void run_malformed_reply_case(TestProtocol protocol, const char *certificate_path,
+                                     const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    next_malformed_reply_after_greeting = 1;
+    if (start_server(&server, protocol, 0, 0, 0, 0, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char error[256] = {0};
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
+        : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result != 0 && error[0] != '\0');
 }
 
 static void run_sync_flags_case(int remote_read, int remote_starred,
@@ -534,6 +612,39 @@ static void run_attachment_download_case(const char *certificate_path,
     }
 }
 
+static void run_binary_attachment_download_case(const char *certificate_path,
+                                               const char *key_path,
+                                               const char *directory)
+{
+    static const unsigned char expected[] = {
+        'A', 0, 'B', '\r', '\n', '-', '-', 'm', 'a', 'i', 'l', 'c', 'l', 'i', '-',
+        't', 'e', 's', 't', 'X', '\r', '\n', 'C', '\r', '\n'
+    };
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 3, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char path[1024], filenames[2][256] = {{0}}, error[256] = {0};
+    size_t count = 0;
+    (void)snprintf(path, sizeof(path), "%s/10-1-binary.bin", directory);
+    int result = network_imap_download_attachments(&account, "test-user", "test-password",
+        0, "INBOX", 10, directory, filenames, 2, &count, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result == 0 && count == 1 && strcmp(filenames[0], "binary.bin") == 0);
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    unsigned char actual[sizeof(expected) + 1U];
+    size_t actual_length = fread(actual, 1, sizeof(actual), file);
+    assert(fclose(file) == 0);
+    assert(actual_length == sizeof(expected));
+    assert(memcmp(actual, expected, sizeof(expected)) == 0);
+    assert(unlink(path) == 0);
+}
+
 static void run_smtp_send_case(const char *certificate_path, const char *key_path,
                                const char *attachment_path,
                                int reject_recipient, int reject_data)
@@ -598,12 +709,17 @@ int main(void)
     run_disconnect_case(TEST_SMTP, certificate_path, key_path);
     run_malformed_greeting_case(TEST_IMAP, certificate_path, key_path);
     run_malformed_greeting_case(TEST_SMTP, certificate_path, key_path);
+    run_timeout_case(TEST_IMAP, certificate_path, key_path);
+    run_timeout_case(TEST_SMTP, certificate_path, key_path);
+    run_malformed_reply_case(TEST_IMAP, certificate_path, key_path);
+    run_malformed_reply_case(TEST_SMTP, certificate_path, key_path);
     run_sync_flags_case(1, 1, certificate_path, key_path);
     run_sync_flags_case(0, 0, certificate_path, key_path);
     run_sync_flags_case(1, 0, certificate_path, key_path);
     run_oversized_flags_response_case(certificate_path, key_path);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 0);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 1);
+    run_binary_attachment_download_case(certificate_path, key_path, attachment_directory);
     run_smtp_send_case(certificate_path, key_path, NULL, 0, 0);
     run_smtp_send_case(certificate_path, key_path, NULL, 1, 0);
     run_smtp_send_case(certificate_path, key_path, NULL, 0, 1);

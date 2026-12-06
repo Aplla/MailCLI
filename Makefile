@@ -17,7 +17,7 @@ TEST_PROTOCOL_TARGET := build/test_protocol_tls
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: all build clean debug release test integration-test asan-ubsan-test install uninstall
+.PHONY: all build clean debug release test integration-test asan-ubsan-test install uninstall benchmark-backup-kdf
 all: $(TARGET)
 build: $(TARGET)
 
@@ -60,7 +60,14 @@ $(TEST_TUI_TARGET): tests/unit/test_tui_offline.c src/ui.c src/cli.c src/storage
 
 $(TEST_PROTOCOL_TARGET): tests/integration/test_protocol_tls.c src/provider.c src/network.c include/network.h include/provider.h include/storage.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_PROTOCOL_TESTING $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c $(LDLIBS)
+
+build/benchmark_backup_kdf: tests/benchmark/backup_kdf.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(LDLIBS)
+
+benchmark-backup-kdf: build/benchmark_backup_kdf
+	./build/benchmark_backup_kdf
 
 test: $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TARGET)
 	./$(TEST_TARGET)

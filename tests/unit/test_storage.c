@@ -14,6 +14,8 @@ void test_network_remote_search_validation(void);
 void test_network_message_categories(void);
 void test_network_html_to_text(void);
 void test_network_mime_text_decode(void);
+void test_network_mime_rejects_invalid_transfer_encoding(void);
+void test_network_mime_boundary_must_start_a_line(void);
 void test_network_mime_large_body(void);
 void test_network_mime_imap_wrapper(void);
 void test_network_imap_fetch_flags_parser(void);
@@ -97,6 +99,8 @@ int main(void)
     test_network_message_categories();
     test_network_html_to_text();
     test_network_mime_text_decode();
+    test_network_mime_rejects_invalid_transfer_encoding();
+    test_network_mime_boundary_must_start_a_line();
     test_network_mime_large_body();
     test_network_mime_imap_wrapper();
     test_network_imap_fetch_flags_parser();

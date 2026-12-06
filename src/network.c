@@ -17,6 +17,20 @@
 #include <openssl/rand.h>
 #include <pthread.h>
 
+#ifdef MAILCLI_PROTOCOL_TESTING
+#define MAILCLI_AUTH_CONNECT_TIMEOUT 2L
+#define MAILCLI_AUTH_TIMEOUT 2L
+#define MAILCLI_MAIL_TIMEOUT 2L
+#define MAILCLI_SMTP_CONNECT_TIMEOUT 2L
+#define MAILCLI_SMTP_TIMEOUT 2L
+#else
+#define MAILCLI_AUTH_CONNECT_TIMEOUT 15L
+#define MAILCLI_AUTH_TIMEOUT 30L
+#define MAILCLI_MAIL_TIMEOUT 45L
+#define MAILCLI_SMTP_CONNECT_TIMEOUT 15L
+#define MAILCLI_SMTP_TIMEOUT 45L
+#endif
+
 typedef enum { MAIL_PROTOCOL_IMAP, MAIL_PROTOCOL_SMTP } MailProtocol;
 
 static pthread_once_t curl_init_once = PTHREAD_ONCE_INIT;
@@ -108,8 +122,8 @@ static int authenticate(const char *host, int port, MailSecurity security, const
     SETOPT(CURLOPT_URL, url);
     SETOPT(CURLOPT_USERNAME, username);
     SETOPT(CURLOPT_ERRORBUFFER, curl_error);
-    SETOPT(CURLOPT_CONNECTTIMEOUT, 15L);
-    SETOPT(CURLOPT_TIMEOUT, 30L);
+    SETOPT(CURLOPT_CONNECTTIMEOUT, MAILCLI_AUTH_CONNECT_TIMEOUT);
+    SETOPT(CURLOPT_TIMEOUT, MAILCLI_AUTH_TIMEOUT);
     SETOPT(CURLOPT_NOSIGNAL, 1L);
     SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -274,8 +288,8 @@ static int configure_mail_transfer(CURL *curl, const Account *account,
 } while (0)
     MAIL_SETOPT(CURLOPT_URL, url);
     MAIL_SETOPT(CURLOPT_USERNAME, username);
-    MAIL_SETOPT(CURLOPT_CONNECTTIMEOUT, 15L);
-    MAIL_SETOPT(CURLOPT_TIMEOUT, 45L);
+    MAIL_SETOPT(CURLOPT_CONNECTTIMEOUT, MAILCLI_AUTH_CONNECT_TIMEOUT);
+    MAIL_SETOPT(CURLOPT_TIMEOUT, MAILCLI_MAIL_TIMEOUT);
     MAIL_SETOPT(CURLOPT_NOSIGNAL, 1L);
     MAIL_SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     MAIL_SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -459,21 +473,36 @@ static int base64_value(unsigned char ch)
 
 static size_t decode_base64(const char *input, size_t length, char *output, size_t capacity)
 {
-    unsigned accumulator = 0;
-    unsigned bits = 0;
-    size_t used = 0;
-    for (size_t i = 0; i < length && used + 1 < capacity; ++i) {
+    unsigned char quartet[4];
+    size_t quartet_size = 0, used = 0;
+    if (input == NULL || output == NULL || capacity == 0) return SIZE_MAX;
+    for (size_t i = 0; i < length; ++i) {
         unsigned char ch = (unsigned char)input[i];
-        if (ch == '=') break;
-        int value = base64_value(ch);
-        if (value < 0) continue;
-        accumulator = (accumulator << 6) | (unsigned)value;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            output[used++] = (char)((accumulator >> bits) & 0xffU);
+        if (isspace(ch)) continue;
+        if (ch != '=' && base64_value(ch) < 0) return SIZE_MAX;
+        quartet[quartet_size++] = ch;
+        if (quartet_size == 4) {
+            int a = base64_value(quartet[0]), b = base64_value(quartet[1]);
+            int c = quartet[2] == '=' ? 0 : base64_value(quartet[2]);
+            int d = quartet[3] == '=' ? 0 : base64_value(quartet[3]);
+            if (a < 0 || b < 0 || c < 0 || d < 0 || quartet[0] == '=' || quartet[1] == '=' ||
+                (quartet[2] == '=' && quartet[3] != '=') ||
+                (quartet[2] == '=' && (b & 15) != 0) ||
+                (quartet[3] == '=' && quartet[2] != '=' && (c & 3) != 0)) return SIZE_MAX;
+            size_t count = quartet[2] == '=' ? 1U : (quartet[3] == '=' ? 2U : 3U);
+            if (count > capacity - 1U - used) return SIZE_MAX;
+            output[used++] = (char)((a << 2) | (b >> 4));
+            if (count > 1U) output[used++] = (char)((b << 4) | (c >> 2));
+            if (count > 2U) output[used++] = (char)((c << 6) | d);
+            quartet_size = 0;
+            if (count != 3U) {
+                for (++i; i < length; ++i)
+                    if (!isspace((unsigned char)input[i])) return SIZE_MAX;
+                break;
+            }
         }
     }
+    if (quartet_size != 0) return SIZE_MAX;
     output[used] = '\0';
     return used;
 }
@@ -490,18 +519,26 @@ static size_t decode_quoted_printable(const char *input, size_t length,
                                       char *output, size_t capacity)
 {
     size_t used = 0;
-    for (size_t i = 0; i < length && used + 1 < capacity; ++i) {
+    if (input == NULL || output == NULL || capacity == 0) return SIZE_MAX;
+    for (size_t i = 0; i < length; ++i) {
         if (input[i] == '=' && i + 1 < length && input[i + 1] == '\r') {
             i++;
             if (i + 1 < length && input[i + 1] == '\n') i++;
+        } else if (input[i] == '=' && i + 1 < length && input[i + 1] == '\n') {
+            i++;
         } else if (input[i] == '=' && i + 2 < length) {
             int hi = hex_value((unsigned char)input[i + 1]);
             int lo = hex_value((unsigned char)input[i + 2]);
             if (hi >= 0 && lo >= 0) {
+                if (used >= capacity - 1U) return SIZE_MAX;
                 output[used++] = (char)((hi << 4) | lo);
                 i += 2;
-            } else output[used++] = input[i];
-        } else output[used++] = input[i];
+            } else return SIZE_MAX;
+        } else if (input[i] == '=') return SIZE_MAX;
+        else {
+            if (used >= capacity - 1U) return SIZE_MAX;
+            output[used++] = input[i];
+        }
     }
     output[used] = '\0';
     return used;
@@ -510,14 +547,20 @@ static size_t decode_quoted_printable(const char *input, size_t length,
 static size_t decode_transfer(const char *encoding, const char *input, size_t length,
                               char *output, size_t capacity)
 {
-    if (strcasestr(encoding, "base64") != NULL)
+    if (encoding == NULL || input == NULL || output == NULL || capacity == 0) return SIZE_MAX;
+    while (isspace((unsigned char)*encoding)) encoding++;
+    if (*encoding == '\0' || strcasecmp(encoding, "7bit") == 0 ||
+        strcasecmp(encoding, "8bit") == 0 || strcasecmp(encoding, "binary") == 0) {
+        if (length > capacity - 1U) return SIZE_MAX;
+        memcpy(output, input, length);
+        output[length] = '\0';
+        return length;
+    }
+    if (strcasecmp(encoding, "base64") == 0)
         return decode_base64(input, length, output, capacity);
-    if (strcasestr(encoding, "quoted-printable") != NULL)
+    if (strcasecmp(encoding, "quoted-printable") == 0)
         return decode_quoted_printable(input, length, output, capacity);
-    size_t used = length < capacity - 1 ? length : capacity - 1;
-    memcpy(output, input, used);
-    output[used] = '\0';
-    return used;
+    return SIZE_MAX;
 }
 
 static size_t html_append_codepoint(char *output, size_t capacity, size_t used, unsigned long value)
@@ -676,6 +719,33 @@ static const char *find_mime_bytes(const char *data, size_t data_length,
     return memmem(data, data_length, needle, needle_length);
 }
 
+/* MIME delimiters only count at line starts, with a legal delimiter suffix. */
+static const char *find_mime_boundary(const char *data, size_t data_length,
+                                      const char *delimiter, size_t delimiter_length)
+{
+    size_t offset = 0;
+    while (offset <= data_length && delimiter_length <= data_length - offset) {
+        size_t line_start = offset;
+        const char *candidate = find_mime_bytes(data + offset, data_length - offset,
+            delimiter, delimiter_length);
+        if (candidate == NULL) return NULL;
+        offset = (size_t)(candidate - data);
+        line_start = offset;
+        if (line_start == 0 || data[line_start - 1] == '\n') {
+            size_t suffix = line_start + delimiter_length;
+            int closing = suffix + 1U < data_length && data[suffix] == '-' &&
+                data[suffix + 1U] == '-';
+            if (closing) suffix += 2U;
+            while (suffix < data_length && (data[suffix] == ' ' || data[suffix] == '\t')) suffix++;
+            if (suffix == data_length || data[suffix] == '\n' ||
+                (data[suffix] == '\r' && suffix + 1U < data_length && data[suffix + 1U] == '\n'))
+                return candidate;
+        }
+        offset = line_start + delimiter_length;
+    }
+    return NULL;
+}
+
 static int extract_mime_part(const char *headers, size_t header_length,
                              const char *payload, size_t payload_length,
                              char *output, size_t capacity, unsigned depth, int html_part)
@@ -705,7 +775,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
                 const char *part = payload;
                 const char *payload_end = payload + payload_length;
                 while (part < payload_end) {
-                    const char *start = find_mime_bytes(part,
+                    const char *start = find_mime_boundary(part,
                         (size_t)(payload_end - part), delimiter, delimiter_length);
                     if (start == NULL) break;
                     start += delimiter_length;
@@ -713,7 +783,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
                     if (remaining >= 2 && start[0] == '-' && start[1] == '-') break;
                     if (remaining >= 2 && start[0] == '\r' && start[1] == '\n') start += 2;
                     else if (remaining >= 1 && start[0] == '\n') start++;
-                    const char *next = find_mime_bytes(start,
+                    const char *next = find_mime_boundary(start,
                         (size_t)(payload_end - start), delimiter, delimiter_length);
                     if (next == NULL) break;
                     const char *split = find_mime_bytes(start, (size_t)(next - start),
@@ -741,6 +811,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
         if (decoded == NULL) return 0;
         size_t decoded_size = decode_transfer(encoding, payload, payload_length,
             decoded, payload_length + 1);
+        if (decoded_size == SIZE_MAX) { free(decoded); return 0; }
         char charset[80] = {0};
         const char *charset_start = strcasestr(content_type, "charset=");
         if (charset_start != NULL) {
@@ -798,6 +869,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
         if (decoded == NULL) return 0;
         size_t decoded_size = decode_transfer(encoding, payload, payload_length,
                                               decoded, payload_length + 1);
+        if (decoded_size == SIZE_MAX) { free(decoded); return 0; }
         char charset[80] = {0};
         const char *charset_start = strcasestr(content_type, "charset=");
         if (charset_start != NULL) {
@@ -1185,7 +1257,7 @@ static int write_attachment_file(const char *directory, unsigned long uid, const
     decoded = malloc(payload_length + 1U);
     if (decoded == NULL) return -1;
     decoded_size = decode_transfer(encoding, payload, payload_length, decoded, payload_length + 1U);
-    if (decoded_size > 10U * 1024U * 1024U) { free(decoded); return -1; }
+    if (decoded_size == SIZE_MAX || decoded_size > 10U * 1024U * 1024U) { free(decoded); return -1; }
     int n = snprintf(path, sizeof(path), "%s/%lu-%zu-%s", directory, uid, *count + 1, safe_name);
     if (n < 0 || (size_t)n >= sizeof(path)) { free(decoded); return -1; }
     int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
@@ -1248,7 +1320,7 @@ static int save_mime_attachments(const char *headers, size_t header_length,
         const char *part = payload;
         const char *payload_end = payload + payload_length;
         while (part < payload_end && *count < capacity) {
-            const char *start = find_mime_bytes(part,
+            const char *start = find_mime_boundary(part,
                 (size_t)(payload_end - part), delimiter, delimiter_length);
             if (start == NULL) break;
             start += delimiter_length;
@@ -1256,7 +1328,7 @@ static int save_mime_attachments(const char *headers, size_t header_length,
             if (remaining >= 2 && start[0] == '-' && start[1] == '-') break;
             if (remaining >= 2 && start[0] == '\r' && start[1] == '\n') start += 2;
             else if (remaining >= 1 && start[0] == '\n') start++;
-            const char *next = find_mime_bytes(start,
+            const char *next = find_mime_boundary(start,
                 (size_t)(payload_end - start), delimiter, delimiter_length);
             if (next == NULL) break;
             const char *split = find_mime_bytes(start, (size_t)(next - start),
@@ -1270,7 +1342,11 @@ static int save_mime_attachments(const char *headers, size_t header_length,
                 const char *part_body = split + separator_size;
                 size_t part_headers = (size_t)(split - start);
                 size_t part_body_size = (size_t)(next - part_body);
-                while (part_body_size > 0 && (part_body[part_body_size - 1] == '\r' || part_body[part_body_size - 1] == '\n')) part_body_size--;
+                /* The CRLF immediately before a boundary frames the MIME part; keep
+                 * any earlier CR/LF bytes because they may belong to a binary file. */
+                if (part_body_size >= 2 && part_body[part_body_size - 2] == '\r' &&
+                    part_body[part_body_size - 1] == '\n') part_body_size -= 2;
+                else if (part_body_size >= 1 && part_body[part_body_size - 1] == '\n') part_body_size--;
                 if (save_mime_attachments(start, part_headers, part_body, part_body_size,
                         directory, uid, filenames, capacity, count, depth + 1) != 0)
                     return -1;
@@ -2450,8 +2526,8 @@ int network_smtp_send_full(const Account *account, const char *username, const c
     SMTP_SETOPT(CURLOPT_URL, url);
     SMTP_SETOPT(CURLOPT_USERNAME, username);
     SMTP_SETOPT(CURLOPT_ERRORBUFFER, curl_error);
-    SMTP_SETOPT(CURLOPT_CONNECTTIMEOUT, 15L);
-    SMTP_SETOPT(CURLOPT_TIMEOUT, 45L);
+    SMTP_SETOPT(CURLOPT_CONNECTTIMEOUT, MAILCLI_SMTP_CONNECT_TIMEOUT);
+    SMTP_SETOPT(CURLOPT_TIMEOUT, MAILCLI_SMTP_TIMEOUT);
     SMTP_SETOPT(CURLOPT_NOSIGNAL, 1L);
     SMTP_SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     SMTP_SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);

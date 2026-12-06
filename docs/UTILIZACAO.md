@@ -47,7 +47,7 @@ O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-s
 
 Na TUI, escolha uma conta e pressione `O` para abrir usando apenas o cache, sem autenticação nem sincronização de rede. A tela identifica o modo offline e permite ler e filtrar mensagens e escolher pastas que já tenham cópia local; ações que exigem o servidor, como atualizar, buscar remotamente, alterar mensagens e enviar, ficam indisponíveis. Corpos não presentes no cache não são baixados.
 
-## Recursos do MailCLI 1.10.6
+## Recursos do MailCLI 1.10.7
 
 As buscas do inbox aceitam `--from`, `--subject`, `--after AAAA-MM-DD` e `--before AAAA-MM-DD`. Salve esses critérios com `mailcli filter save EMAIL NOME ...` e aplique-os com `mailcli inbox EMAIL --filter NOME`. Use `--format csv` ou `--format json` para exportar os resultados da listagem. `mailcli read` mostra o corpo da mensagem como texto; `mailcli attachments` salva anexos e `mailcli export EMAIL UID` salva a mensagem completa no formato EML, sem sobrescrever arquivos existentes.
 
@@ -55,7 +55,7 @@ As buscas do inbox aceitam `--from`, `--subject`, `--after AAAA-MM-DD` e `--befo
 
 Configure uma assinatura com `mailcli signature EMAIL set "Nome"` e modelos com `mailcli template EMAIL save resposta --subject "Assunto" --body "Texto"`. Use `mailcli send ... --template resposta` para reutilizar um modelo, `--no-signature` para omitir a assinatura ou `--at "AAAA-MM-DD HH:MM"` para agendar o envio. No modo interativo, o envio pede confirmação; em execução sem terminal, informe `--yes`. A fila é executada por `mailcli schedule EMAIL run` ou enquanto `mailcli watch` estiver em execução; use `list` e `cancel ID` para gerenciá-la.
 
-`mailcli keys list` mostra as ações configuráveis da TUI; `mailcli keys set AÇÃO TECLA` altera uma tecla e `mailcli keys reset` restaura os padrões. Para migrar contas e credenciais entre instalações, use `mailcli config export ARQUIVO` e `mailcli config import ARQUIVO`. Backups novos usam AES-256-GCM e PBKDF2-HMAC-SHA256 com parâmetros versionados e autenticados; o importador continua aceitando o formato anterior. Use uma senha de backup exclusiva, pois ela protege todos os segredos exportados. Segredos importados voltam ao cofre de credenciais do sistema.
+`mailcli keys list` mostra as ações configuráveis da TUI; `mailcli keys set AÇÃO TECLA` altera uma tecla e `mailcli keys reset` restaura os padrões. Para migrar contas e credenciais entre instalações, use `mailcli config export ARQUIVO` e `mailcli config import ARQUIVO`. Backups novos usam AES-256-GCM e PBKDF2-HMAC-SHA256 com parâmetros versionados e autenticados; o importador continua aceitando o formato anterior. Use uma senha de backup exclusiva, pois ela protege todos os segredos exportados. Segredos importados voltam ao cofre de credenciais do sistema. O layout binário e o benchmark dos parâmetros estão descritos em [BACKUP.md](BACKUP.md). A leitura de texto e anexos MIME valida as codificações suportadas; veja a [matriz de suporte e limitações](MIME.md).
 
 ## Aparência
 
