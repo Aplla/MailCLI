@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.1
+
+- Run batch IMAP message actions in a worker instead of blocking the TUI for each message.
+- Apply successful per-message results to the local view and cache after the worker completes.
+
 ## 1.10
 
 - Run single-message IMAP actions in a worker and apply successful changes to the UI cache on the main thread.

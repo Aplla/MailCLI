@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/incoming-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/outgoing-SMTP-0B7285)
-![Version](https://img.shields.io/badge/version-1.10-2F9E44)
+![Version](https://img.shields.io/badge/version-1.10.1-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ The program connects to IMAP and SMTP servers, keeps a local cache for reading a
 | Interface | Keyboard and mouse support, multiple accounts, background refresh, and configurable shortcuts. |
 | Languages | English (`en_US`), Portuguese (`pt_BR`), and Spanish (`es_ES`) in the CLI and TUI. |
 
-MailCLI 1.10 runs individual IMAP message actions in the background while keeping the TUI responsive. See [providers and limitations](docs/PROVEDORES.md) for authentication compatibility. Proton Mail via Bridge and OAuth for Yahoo/AOL and Zoho are not integrated.
+MailCLI 1.10.1 runs individual and batch IMAP message actions in the background while keeping the TUI responsive. See [providers and limitations](docs/PROVEDORES.md) for authentication compatibility. Proton Mail via Bridge and OAuth for Yahoo/AOL and Zoho are not integrated.
 
 ## Project layout
 

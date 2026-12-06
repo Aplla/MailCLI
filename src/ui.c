@@ -305,8 +305,12 @@ typedef struct {
     MailSession session;
     char owner_email[256];
     char mailbox[256];
-    unsigned long uid;
+    unsigned long uids[MAILCLI_INBOX_LIMIT];
+    size_t uid_count;
+    unsigned long changed_uids[MAILCLI_INBOX_LIMIT];
+    size_t changed_count;
     MailMessageAction action;
+    int remove_items;
     int status;
     char error[256];
 } InboxActionTask;
@@ -2007,9 +2011,15 @@ static void stop_inbox_sync(void)
 static void *inbox_action_worker(void *context)
 {
     InboxActionTask *task = context;
-    task->status = network_imap_message_action_mailbox(&task->session.account,
-        task->session.imap_username, task->session.secret, task->session.oauth2,
-        task->mailbox, task->uid, task->action, task->error, sizeof(task->error));
+    task->changed_count = 0;
+    for (size_t i = 0; i < task->uid_count; ++i) {
+        if (network_imap_message_action_mailbox(&task->session.account,
+                task->session.imap_username, task->session.secret, task->session.oauth2,
+                task->mailbox, task->uids[i], task->action,
+                task->error, sizeof(task->error)) == 0)
+            task->changed_uids[task->changed_count++] = task->uids[i];
+    }
+    task->status = task->changed_count > 0 ? 0 : -1;
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -2036,6 +2046,10 @@ static void stop_inbox_action(void)
     inbox_action_task.active = 0;
     inbox_action_task.done = 0;
     secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+    secure_clear(inbox_action_task.uids, sizeof(inbox_action_task.uids));
+    secure_clear(inbox_action_task.changed_uids, sizeof(inbox_action_task.changed_uids));
+    inbox_action_task.uid_count = 0;
+    inbox_action_task.changed_count = 0;
     inbox_action_task.error[0] = '\0';
     (void)pthread_mutex_unlock(&inbox_action_task.mutex);
 }
@@ -2053,8 +2067,12 @@ static void poll_inbox_action(sqlite3 *db, MailSession *session)
     }
     int discard = inbox_action_task.discard_result;
     int status = inbox_action_task.status;
-    unsigned long uid = inbox_action_task.uid;
+    unsigned long changed_uids[MAILCLI_INBOX_LIMIT] = {0};
+    size_t changed_count = inbox_action_task.changed_count;
+    if (changed_count > MAILCLI_INBOX_LIMIT) changed_count = MAILCLI_INBOX_LIMIT;
+    memcpy(changed_uids, inbox_action_task.changed_uids, changed_count * sizeof(changed_uids[0]));
     MailMessageAction action = inbox_action_task.action;
+    int remove_items = inbox_action_task.remove_items;
     char owner_email[sizeof(inbox_action_task.owner_email)];
     char mailbox[sizeof(inbox_action_task.mailbox)];
     (void)snprintf(owner_email, sizeof(owner_email), "%s", inbox_action_task.owner_email);
@@ -2062,6 +2080,10 @@ static void poll_inbox_action(sqlite3 *db, MailSession *session)
     inbox_action_task.active = 0;
     inbox_action_task.done = 0;
     secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+    secure_clear(inbox_action_task.uids, sizeof(inbox_action_task.uids));
+    secure_clear(inbox_action_task.changed_uids, sizeof(inbox_action_task.changed_uids));
+    inbox_action_task.uid_count = 0;
+    inbox_action_task.changed_count = 0;
     inbox_action_task.error[0] = '\0';
     (void)pthread_mutex_unlock(&inbox_action_task.mutex);
 
@@ -2075,21 +2097,30 @@ static void poll_inbox_action(sqlite3 *db, MailSession *session)
         inbox_notice_until = time(NULL) + 8;
         return;
     }
-    size_t message_index = inbox_message_count;
-    for (size_t i = 0; i < inbox_message_count; ++i)
-        if (inbox_messages[i].uid == uid) { message_index = i; break; }
-    if (message_index == inbox_message_count) return;
-    MailMessage *message = &inbox_messages[message_index];
-    if (action == MAIL_ACTION_MARK_READ) message->is_read = 1;
-    else if (action == MAIL_ACTION_MARK_UNREAD) message->is_read = 0;
-    else if (action == MAIL_ACTION_STAR) message->is_starred = 1;
-    else if (action == MAIL_ACTION_UNSTAR) message->is_starred = 0;
-    else if (action == MAIL_ACTION_DELETE || action == MAIL_ACTION_ARCHIVE) {
-        if (message_index + 1 < inbox_message_count)
-            memmove(&inbox_messages[message_index], &inbox_messages[message_index + 1],
-                (inbox_message_count - message_index - 1) * sizeof(inbox_messages[0]));
-        inbox_message_count--;
-        memset(&inbox_messages[inbox_message_count], 0, sizeof(inbox_messages[0]));
+    if (changed_count == 0) return;
+    if (remove_items) {
+        size_t retained = 0;
+        for (size_t i = 0; i < inbox_message_count; ++i) {
+            int remove = 0;
+            for (size_t j = 0; j < changed_count; ++j)
+                if (inbox_messages[i].uid == changed_uids[j]) { remove = 1; break; }
+            if (!remove) inbox_messages[retained++] = inbox_messages[i];
+        }
+        if (retained < inbox_message_count)
+            memset(&inbox_messages[retained], 0,
+                (inbox_message_count - retained) * sizeof(inbox_messages[0]));
+        inbox_message_count = retained;
+    } else {
+        for (size_t i = 0; i < inbox_message_count; ++i) {
+            int changed = 0;
+            for (size_t j = 0; j < changed_count; ++j)
+                if (inbox_messages[i].uid == changed_uids[j]) { changed = 1; break; }
+            if (!changed) continue;
+            if (action == MAIL_ACTION_MARK_READ) inbox_messages[i].is_read = 1;
+            else if (action == MAIL_ACTION_MARK_UNREAD) inbox_messages[i].is_read = 0;
+            else if (action == MAIL_ACTION_STAR) inbox_messages[i].is_starred = 1;
+            else if (action == MAIL_ACTION_UNSTAR) inbox_messages[i].is_starred = 0;
+        }
     }
     inbox_selected = 0;
     rebuild_inbox_view();
@@ -2099,9 +2130,56 @@ static void poll_inbox_action(sqlite3 *db, MailSession *session)
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
             _("A mensagem mudou no servidor, mas a cópia local não foi atualizada."));
     } else {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Mensagem atualizada."));
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu messages changed."), changed_count);
     }
     inbox_notice_until = time(NULL) + 5;
+    secure_clear(changed_uids, sizeof(changed_uids));
+}
+
+static int start_inbox_action(MailSession *session, const unsigned long *uids,
+                              size_t uid_count, MailMessageAction action,
+                              int remove_items)
+{
+    if (session == NULL || uids == NULL || uid_count == 0 ||
+        uid_count > MAILCLI_INBOX_LIMIT) return -1;
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    if (inbox_action_task.active) {
+        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+        return -1;
+    }
+    inbox_action_task.session = *session;
+    inbox_action_task.session.account.email = inbox_action_task.session.email;
+    inbox_action_task.session.account.display_name = inbox_action_task.session.email;
+    inbox_action_task.session.account.imap_host = inbox_action_task.session.imap_host;
+    inbox_action_task.session.account.smtp_host = inbox_action_task.session.smtp_host;
+    inbox_action_task.session.account.tls_ca_file = inbox_action_task.session.ca_file;
+    inbox_action_task.session.account.oauth_client_id = inbox_action_task.session.oauth_client_id;
+    (void)snprintf(inbox_action_task.owner_email, sizeof(inbox_action_task.owner_email), "%s", session->email);
+    (void)snprintf(inbox_action_task.mailbox, sizeof(inbox_action_task.mailbox), "%s", inbox_mailbox);
+    memcpy(inbox_action_task.uids, uids, uid_count * sizeof(uids[0]));
+    inbox_action_task.uid_count = uid_count;
+    inbox_action_task.changed_count = 0;
+    inbox_action_task.action = action;
+    inbox_action_task.remove_items = remove_items;
+    inbox_action_task.status = -1;
+    inbox_action_task.error[0] = '\0';
+    inbox_action_task.done = 0;
+    inbox_action_task.discard_result = 0;
+    inbox_action_task.active = 1;
+    int thread_result = pthread_create(&inbox_action_task.thread, NULL,
+        inbox_action_worker, &inbox_action_task);
+    if (thread_result != 0) {
+        inbox_action_task.active = 0;
+        secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+        secure_clear(inbox_action_task.uids, sizeof(inbox_action_task.uids));
+        inbox_action_task.uid_count = 0;
+        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+        return -1;
+    }
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Updating messages on the server…"));
+    inbox_notice_until = time(NULL) + 30;
+    return 0;
 }
 
 static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessageAction action)
@@ -2120,36 +2198,11 @@ static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessa
     if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
     if (session_refresh_token(db, session) != 0) { refresh(); (void)getch(); return; }
     unsigned long uid = inbox_messages[inbox_visible_messages[inbox_selected]].uid;
-    (void)pthread_mutex_lock(&inbox_action_task.mutex);
-    inbox_action_task.session = *session;
-    inbox_action_task.session.account.email = inbox_action_task.session.email;
-    inbox_action_task.session.account.display_name = inbox_action_task.session.email;
-    inbox_action_task.session.account.imap_host = inbox_action_task.session.imap_host;
-    inbox_action_task.session.account.smtp_host = inbox_action_task.session.smtp_host;
-    inbox_action_task.session.account.tls_ca_file = inbox_action_task.session.ca_file;
-    inbox_action_task.session.account.oauth_client_id = inbox_action_task.session.oauth_client_id;
-    (void)snprintf(inbox_action_task.owner_email, sizeof(inbox_action_task.owner_email), "%s", session->email);
-    (void)snprintf(inbox_action_task.mailbox, sizeof(inbox_action_task.mailbox), "%s", inbox_mailbox);
-    inbox_action_task.uid = uid;
-    inbox_action_task.action = action;
-    inbox_action_task.status = -1;
-    inbox_action_task.error[0] = '\0';
-    inbox_action_task.done = 0;
-    inbox_action_task.discard_result = 0;
-    inbox_action_task.active = 1;
-    int thread_result = pthread_create(&inbox_action_task.thread, NULL,
-        inbox_action_worker, &inbox_action_task);
-    if (thread_result != 0) {
-        inbox_action_task.active = 0;
-        secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
-        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+    if (start_inbox_action(session, &uid, 1, action,
+            action == MAIL_ACTION_DELETE || action == MAIL_ACTION_ARCHIVE) != 0) {
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Não foi possível iniciar a alteração da mensagem."));
         inbox_notice_until = time(NULL) + 6;
-        return;
     }
-    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Atualizando mensagem no servidor…"));
-    inbox_notice_until = time(NULL) + 30;
 }
 
 static void snooze_selected_message(sqlite3 *db, MailSession *session)
@@ -2863,45 +2916,21 @@ static void batch_visible_messages(sqlite3 *db, MailSession *session)
     size_t uid_count = count;
     for (size_t i = 0; i < count; ++i)
         uids[i] = inbox_messages[inbox_visible_messages[i]].uid;
-    unsigned long changed_uids[MAILCLI_INBOX_LIMIT];
-    size_t changed_count = 0;
-    char error[256] = {0};
     if (session_refresh_token(db, session) != 0) {
         inbox_threaded = threaded;
         rebuild_inbox_view();
         draw_notice(LINES - 2, _("Não foi possível renovar a sessão da conta."));
         refresh(); (void)getch(); return;
     }
-    for (size_t i = 0; i < uid_count; ++i) {
-        if (network_imap_message_action_mailbox(&session->account, session->imap_username,
-                session->secret, session->oauth2, inbox_mailbox, uids[i], action,
-                error, sizeof(error)) == 0) {
-            changed_uids[changed_count++] = uids[i];
-            for (size_t j = 0; j < inbox_message_count; ++j) if (inbox_messages[j].uid == uids[i]) {
-                if (action == MAIL_ACTION_MARK_READ) inbox_messages[j].is_read = 1;
-                else if (action == MAIL_ACTION_MARK_UNREAD) inbox_messages[j].is_read = 0;
-                else if (action == MAIL_ACTION_STAR) inbox_messages[j].is_starred = 1;
-                else if (action == MAIL_ACTION_UNSTAR) inbox_messages[j].is_starred = 0;
-                break;
-            }
-        }
+    if (start_inbox_action(session, uids, uid_count, action, remove_items) != 0) {
+        inbox_threaded = threaded;
+        rebuild_inbox_view();
+        draw_notice(LINES - 2, _("Não foi possível iniciar a ação em lote."));
+        refresh(); (void)getch(); return;
     }
-    if (remove_items && changed_count) {
-        size_t retained = 0;
-        for (size_t i = 0; i < inbox_message_count; ++i) {
-            int remove = 0;
-            for (size_t j = 0; j < changed_count; ++j)
-                if (inbox_messages[i].uid == changed_uids[j]) { remove = 1; break; }
-            if (!remove) inbox_messages[retained++] = inbox_messages[i];
-        }
-        inbox_message_count = retained;
-    }
-    if (inbox_uidvalidity)
-        (void)storage_messages_save_recent_mailbox(db, session->email, inbox_mailbox,
-            inbox_uidvalidity, inbox_messages, inbox_message_count);
-    inbox_threaded = threaded; inbox_selected = inbox_scroll = 0; rebuild_inbox_view();
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu messages changed."), changed_count);
-    inbox_notice_until = time(NULL) + 6;
+    inbox_threaded = threaded;
+    inbox_selected = inbox_scroll = 0;
+    rebuild_inbox_view();
 }
 
 static void template_menu(sqlite3 *db, MailSession *session)
