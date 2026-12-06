@@ -317,6 +317,23 @@ typedef struct {
 
 static InboxActionTask inbox_action_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int status;
+    MailSession session;
+    char mailbox[256];
+    char directory[512];
+    unsigned long uid;
+    char filenames[16][256];
+    size_t count;
+    char error[256];
+} AttachmentDownloadTask;
+
+static AttachmentDownloadTask attachment_download_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -332,6 +349,7 @@ static int inbox_action_is_active(void);
 static void stop_inbox_search(void);
 static void stop_message_fetch(void);
 static void stop_inbox_action(void);
+static void stop_attachment_download(void);
 
 static size_t utf8_prefix(const char *text, int max_columns)
 {
@@ -796,6 +814,7 @@ static int message_body_needs_refresh(const char *body)
 
 static size_t draw_message_screen(const MailMessage *message, const char *body,
                                   int first_body_row, int body_fetch_failed, int body_loading,
+                                  int attachment_loading,
                                   size_t body_scroll, int offline)
 {
     erase();
@@ -810,6 +829,10 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     if (body_loading) {
         attrset(COLOR_PAIR(UI_PAIR_MUTED));
         mvaddstr(first_body_row - 1, 2, _("Carregando o corpo completo da mensagem…"));
+        attrset(COLOR_PAIR(UI_PAIR_BASE));
+    } else if (attachment_loading) {
+        attrset(COLOR_PAIR(UI_PAIR_MUTED));
+        mvaddstr(first_body_row - 1, 2, _("Baixando anexos…"));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     } else if (body_fetch_failed) {
         attrset(COLOR_PAIR(UI_PAIR_WARNING));
@@ -920,6 +943,107 @@ static void stop_message_fetch(void)
     (void)pthread_mutex_unlock(&message_fetch_task.mutex);
 }
 
+static void *attachment_download_worker(void *context)
+{
+    AttachmentDownloadTask *task = context;
+    task->status = network_imap_download_attachments(&task->session.account,
+        task->session.imap_username, task->session.secret, task->session.oauth2,
+        task->mailbox, task->uid, task->directory, task->filenames, 16,
+        &task->count, task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int start_attachment_download(MailSession *session, unsigned long uid,
+                                     const char *mailbox, const char *directory)
+{
+    (void)pthread_mutex_lock(&attachment_download_task.mutex);
+    if (attachment_download_task.active) {
+        (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+        return -1;
+    }
+    attachment_download_task.session = *session;
+    attachment_download_task.session.account.email = attachment_download_task.session.email;
+    attachment_download_task.session.account.display_name = attachment_download_task.session.email;
+    attachment_download_task.session.account.imap_host = attachment_download_task.session.imap_host;
+    attachment_download_task.session.account.smtp_host = attachment_download_task.session.smtp_host;
+    attachment_download_task.session.account.tls_ca_file = attachment_download_task.session.ca_file;
+    attachment_download_task.session.account.oauth_client_id = attachment_download_task.session.oauth_client_id;
+    (void)snprintf(attachment_download_task.mailbox, sizeof(attachment_download_task.mailbox), "%s", mailbox);
+    (void)snprintf(attachment_download_task.directory, sizeof(attachment_download_task.directory), "%s", directory);
+    attachment_download_task.uid = uid;
+    memset(attachment_download_task.filenames, 0, sizeof(attachment_download_task.filenames));
+    attachment_download_task.count = 0;
+    attachment_download_task.error[0] = '\0';
+    attachment_download_task.status = -1;
+    attachment_download_task.done = 0;
+    attachment_download_task.active = 1;
+    int thread_result = pthread_create(&attachment_download_task.thread, NULL,
+        attachment_download_worker, &attachment_download_task);
+    if (thread_result != 0) {
+        attachment_download_task.active = 0;
+        secure_clear(attachment_download_task.session.secret, sizeof(attachment_download_task.session.secret));
+        (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+        return -1;
+    }
+    (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+    return 0;
+}
+
+static int poll_attachment_download(void)
+{
+    (void)pthread_mutex_lock(&attachment_download_task.mutex);
+    if (!attachment_download_task.active || !attachment_download_task.done) {
+        (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+        return 0;
+    }
+    if (pthread_join(attachment_download_task.thread, NULL) != 0) {
+        (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+        return 0;
+    }
+    int status = attachment_download_task.status;
+    size_t count = attachment_download_task.count;
+    char directory[sizeof(attachment_download_task.directory)];
+    char error[sizeof(attachment_download_task.error)];
+    (void)snprintf(directory, sizeof(directory), "%s", attachment_download_task.directory);
+    (void)snprintf(error, sizeof(error), "%s", attachment_download_task.error);
+    attachment_download_task.active = 0;
+    attachment_download_task.done = 0;
+    secure_clear(attachment_download_task.session.secret, sizeof(attachment_download_task.session.secret));
+    secure_clear(attachment_download_task.filenames, sizeof(attachment_download_task.filenames));
+    attachment_download_task.count = 0;
+    attachment_download_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+    if (status == 0)
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu anexo(s) salvo(s) em %.64s"), count, directory);
+    else
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
+            error[0] ? error : _("Não foi possível baixar os anexos."));
+    inbox_notice_until = time(NULL) + 8;
+    secure_clear(directory, sizeof(directory));
+    secure_clear(error, sizeof(error));
+    return 1;
+}
+
+static void stop_attachment_download(void)
+{
+    (void)pthread_mutex_lock(&attachment_download_task.mutex);
+    int active = attachment_download_task.active;
+    pthread_t thread = attachment_download_task.thread;
+    (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+    if (active && pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&attachment_download_task.mutex);
+    attachment_download_task.active = 0;
+    attachment_download_task.done = 0;
+    secure_clear(attachment_download_task.session.secret, sizeof(attachment_download_task.session.secret));
+    secure_clear(attachment_download_task.filenames, sizeof(attachment_download_task.filenames));
+    attachment_download_task.count = 0;
+    attachment_download_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+}
+
 static void show_message(sqlite3 *db, MailSession *session, const MailMessage *message)
 {
     MailMessage loaded_message;
@@ -930,6 +1054,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     int body_fetch_failed = 0;
     int body_loading = 0;
     int fetch_pending = 0;
+    int attachment_pending = 0;
     size_t cached_body_length = strlen(message->body);
     int refresh_body = cached_body_length == 0 || message_body_needs_refresh(message->body) ||
         cached_body_length >= sizeof(message->body) - 1 || cached_body_length == 4095;
@@ -952,11 +1077,20 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     if (body_fetch_failed) first_body_row++;
     size_t body_scroll = 0;
     size_t body_total = draw_message_screen(message, display_body,
-        first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
-    timeout(fetch_pending ? 250 : -1);
+        first_body_row, body_fetch_failed, body_loading, attachment_pending,
+        body_scroll, session->offline);
+    timeout(fetch_pending || attachment_pending ? 250 : -1);
     int key;
     for (;;) {
         key = getch();
+        if (attachment_pending && poll_attachment_download()) {
+            attachment_pending = 0;
+            body_total = draw_message_screen(message, display_body,
+                first_body_row, body_fetch_failed, body_loading, attachment_pending,
+                body_scroll, session->offline);
+            draw_notice(LINES - 2, inbox_notice);
+            timeout(fetch_pending ? 250 : -1);
+        }
         if (fetch_pending) {
             (void)pthread_mutex_lock(&message_fetch_task.mutex);
             if (message_fetch_task.done && pthread_join(message_fetch_task.thread, NULL) == 0) {
@@ -1005,21 +1139,23 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                 if (body_fetch_failed) first_body_row++;
                 body_scroll = 0;
                 body_total = draw_message_screen(message, display_body,
-                    first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
-                timeout(-1);
+                    first_body_row, body_fetch_failed, body_loading, attachment_pending,
+                    body_scroll, session->offline);
+                timeout(attachment_pending ? 250 : -1);
             } else {
                 (void)pthread_mutex_unlock(&message_fetch_task.mutex);
             }
         }
         if (key == 27 || key == KEY_BACKSPACE || key == 127 || key == 'q' || key == 'Q') {
+            stop_attachment_download();
             stop_message_fetch();
             if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
             free(loaded_body);
             return;
         }
-        if (fetch_pending && (key == 'r' || key == 'R' || key == 'f' || key == 'F' ||
+        if ((fetch_pending || attachment_pending) && (key == 'r' || key == 'R' || key == 'f' || key == 'F' ||
                               key == 'a' || key == 'A')) {
-            draw_notice(LINES - 2, _("Aguarde o carregamento do corpo antes de responder, encaminhar ou baixar anexos."));
+            draw_notice(LINES - 2, _("Aguarde a operação atual terminar antes de responder, encaminhar ou baixar anexos."));
             refresh();
             continue;
         }
@@ -1066,7 +1202,8 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             }
             if (body_scroll > maximum) body_scroll = maximum;
             body_total = draw_message_screen(message, display_body,
-                first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
+                first_body_row, body_fetch_failed, body_loading, attachment_pending,
+                body_scroll, session->offline);
             continue;
         }
         if (key == 'r' || key == 'R') {
@@ -1127,9 +1264,6 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                 continue;
             }
             char directory[512] = {0};
-            char saved_names[16][256] = {{0}};
-            char attachment_error[256] = {0};
-            size_t saved_count = 0;
             const char *home = getenv("HOME");
             if (home && snprintf(directory, sizeof(directory), "%s/Downloads", home) >= (int)sizeof(directory))
                 directory[0] = '\0';
@@ -1137,21 +1271,21 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                 _("Salvar anexos em (pasta existente)"), NULL, directory[0] ? directory : NULL,
                 directory, sizeof(directory));
             if (selected == 0 && session_refresh_token(db, session) == 0 &&
-                network_imap_download_attachments(&session->account, session->imap_username,
-                    session->secret, session->oauth2, inbox_mailbox, message->uid,
-                    directory, saved_names, 16, &saved_count, attachment_error, sizeof(attachment_error)) == 0) {
-                (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu anexo(s) salvo(s) em %.64s"), saved_count, directory);
-                inbox_notice_until = time(NULL) + 12;
-                draw_notice(LINES - 2, inbox_notice);
+                start_attachment_download(session, message->uid, inbox_mailbox, directory) == 0) {
+                attachment_pending = 1;
+                (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Baixando anexos em segundo plano…"));
+                inbox_notice_until = time(NULL) + 30;
+                timeout(250);
+                body_total = draw_message_screen(message, display_body,
+                    first_body_row, body_fetch_failed, body_loading, attachment_pending,
+                    body_scroll, session->offline);
+                continue;
             } else {
                 draw_notice(LINES - 2, selected == -2 ? _("Download cancelado.") :
-                    (attachment_error[0] ? attachment_error : _("Não foi possível baixar os anexos.")));
+                    _("Não foi possível iniciar o download dos anexos."));
             }
-            refresh(); (void)getch();
-            if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
-            free(loaded_body);
-            stop_message_fetch();
-            return;
+            refresh();
+            timeout(fetch_pending ? 250 : -1);
         }
     }
 }

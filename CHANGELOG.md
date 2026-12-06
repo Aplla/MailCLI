@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.2
+
+- Download message attachments in a background worker while leaving the message view interactive.
+- Report download completion or failure in the TUI after the worker finishes.
+
 ## 1.10.1
 
 - Run batch IMAP message actions in a worker instead of blocking the TUI for each message.

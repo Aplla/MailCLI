@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recebimento-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envio-SMTP-0B7285)
-![Versão](https://img.shields.io/badge/versão-1.10.1-2F9E44)
+![Versão](https://img.shields.io/badge/versão-1.10.2-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ O programa se conecta a servidores IMAP e SMTP, mantém um cache local para leit
 | Interface | TUI com teclado e mouse, múltiplas contas, atualização em segundo plano e atalhos configuráveis. |
 | Idiomas | Inglês (`en_US`), português (`pt_BR`) e espanhol (`es_ES`), no CLI e na TUI. |
 
-O MailCLI 1.10.1 executa ações individuais e em lote de mensagens IMAP em segundo plano, mantendo a TUI responsiva. Consulte [provedores e limites](docs/PROVEDORES.md) para ver a compatibilidade de autenticação. Proton Mail via Bridge e OAuth de Yahoo/AOL e Zoho não estão integrados.
+O MailCLI 1.10.2 baixa anexos de mensagens em segundo plano, mantendo a TUI interativa. Consulte [provedores e limites](docs/PROVEDORES.md) para ver a compatibilidade de autenticação. Proton Mail via Bridge e OAuth de Yahoo/AOL e Zoho não estão integrados.
 
 ## Estrutura
 
