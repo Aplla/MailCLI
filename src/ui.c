@@ -279,6 +279,23 @@ typedef struct {
 
 static InboxSearchTask inbox_search_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int status;
+    unsigned long uid;
+    char mailbox[256];
+    MailSession session;
+    MailMessage message;
+    char *body;
+    size_t body_length;
+    char error[256];
+} MessageFetchTask;
+
+static MessageFetchTask message_fetch_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -290,6 +307,7 @@ static int inbox_sync_is_active(void)
 static int session_refresh_token(sqlite3 *db, MailSession *session);
 static const char *smtp_error_summary(const char *error);
 static void stop_inbox_search(void);
+static void stop_message_fetch(void);
 
 static size_t utf8_prefix(const char *text, int max_columns)
 {
@@ -753,7 +771,7 @@ static int message_body_needs_refresh(const char *body)
 }
 
 static size_t draw_message_screen(const MailMessage *message, const char *body,
-                                  int first_body_row, int body_fetch_failed,
+                                  int first_body_row, int body_fetch_failed, int body_loading,
                                   size_t body_scroll, int offline)
 {
     erase();
@@ -765,7 +783,11 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     mvaddstr(4, 2, _("Assunto:")); draw_clipped(4, 11, message->subject, COLS - 13);
     if (message->date[0]) { mvaddstr(5, 2, _("Data:")); draw_clipped(5, 8, message->date, COLS - 10); }
     attrset(COLOR_PAIR(UI_PAIR_BASE));
-    if (body_fetch_failed) {
+    if (body_loading) {
+        attrset(COLOR_PAIR(UI_PAIR_MUTED));
+        mvaddstr(first_body_row - 1, 2, _("Carregando o corpo completo da mensagem…"));
+        attrset(COLOR_PAIR(UI_PAIR_BASE));
+    } else if (body_fetch_failed) {
         attrset(COLOR_PAIR(UI_PAIR_WARNING));
         mvaddstr(first_body_row - 1, 2, _("Não foi possível carregar o texto atualizado desta mensagem."));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
@@ -804,6 +826,76 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     return body_total;
 }
 
+static void *message_fetch_worker(void *context)
+{
+    MessageFetchTask *task = context;
+    task->status = network_imap_fetch_message_full(&task->session.account,
+        task->session.imap_username, task->session.secret, task->session.oauth2,
+        task->mailbox, task->uid, &task->message, &task->body,
+        &task->body_length, task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int start_message_fetch(MailSession *session, unsigned long uid, const char *mailbox)
+{
+    (void)pthread_mutex_lock(&message_fetch_task.mutex);
+    if (message_fetch_task.active) {
+        (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+        return -1;
+    }
+    message_fetch_task.session = *session;
+    message_fetch_task.session.account.email = message_fetch_task.session.email;
+    message_fetch_task.session.account.display_name = message_fetch_task.session.email;
+    message_fetch_task.session.account.imap_host = message_fetch_task.session.imap_host;
+    message_fetch_task.session.account.smtp_host = message_fetch_task.session.smtp_host;
+    message_fetch_task.session.account.tls_ca_file = message_fetch_task.session.ca_file;
+    message_fetch_task.session.account.oauth_client_id = message_fetch_task.session.oauth_client_id;
+    message_fetch_task.uid = uid;
+    (void)snprintf(message_fetch_task.mailbox, sizeof(message_fetch_task.mailbox), "%s", mailbox);
+    memset(&message_fetch_task.message, 0, sizeof(message_fetch_task.message));
+    message_fetch_task.body = NULL;
+    message_fetch_task.body_length = 0;
+    message_fetch_task.error[0] = '\0';
+    message_fetch_task.status = -1;
+    message_fetch_task.done = 0;
+    message_fetch_task.active = 1;
+    int thread_result = pthread_create(&message_fetch_task.thread, NULL,
+        message_fetch_worker, &message_fetch_task);
+    if (thread_result != 0) {
+        message_fetch_task.active = 0;
+        secure_clear(message_fetch_task.session.secret, sizeof(message_fetch_task.session.secret));
+        (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+        return -1;
+    }
+    (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+    return 0;
+}
+
+static void stop_message_fetch(void)
+{
+    (void)pthread_mutex_lock(&message_fetch_task.mutex);
+    int active = message_fetch_task.active;
+    pthread_t thread = message_fetch_task.thread;
+    (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+    if (active && pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&message_fetch_task.mutex);
+    message_fetch_task.active = 0;
+    message_fetch_task.done = 0;
+    secure_clear(message_fetch_task.session.secret, sizeof(message_fetch_task.session.secret));
+    secure_clear(&message_fetch_task.message, sizeof(message_fetch_task.message));
+    if (message_fetch_task.body != NULL) {
+        secure_clear(message_fetch_task.body, message_fetch_task.body_length);
+        free(message_fetch_task.body);
+        message_fetch_task.body = NULL;
+    }
+    message_fetch_task.body_length = 0;
+    message_fetch_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+}
+
 static void show_message(sqlite3 *db, MailSession *session, const MailMessage *message)
 {
     MailMessage loaded_message;
@@ -811,33 +903,19 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     char *loaded_body = NULL;
     size_t loaded_body_length = 0;
     const char *display_body = message->body;
-    char error[256] = {0};
     int body_fetch_failed = 0;
+    int body_loading = 0;
+    int fetch_pending = 0;
     size_t cached_body_length = strlen(message->body);
     int refresh_body = cached_body_length == 0 || message_body_needs_refresh(message->body) ||
         cached_body_length >= sizeof(message->body) - 1 || cached_body_length == 4095;
     if (refresh_body && !session->offline) {
         if (session_refresh_token(db, session) == 0 &&
-            network_imap_fetch_message_full(&session->account, session->imap_username,
-                session->secret, session->oauth2, inbox_mailbox, message->uid,
-                &loaded_message, &loaded_body, &loaded_body_length,
-                error, sizeof(error)) == 0 &&
-            !message_body_needs_refresh(loaded_message.body)) {
-            message = &loaded_message;
-            display_body = loaded_body;
-            for (size_t i = 0; i < inbox_message_count; ++i) {
-                if (inbox_messages[i].uid == message->uid) {
-                    inbox_messages[i] = loaded_message;
-                    if (!inbox_remote_search && inbox_uidvalidity != 0)
-                        (void)storage_messages_save_recent_mailbox(db, session->email,
-                            inbox_mailbox, inbox_uidvalidity, inbox_messages, inbox_message_count);
-                    break;
-                }
-            }
+            start_message_fetch(session, message->uid, inbox_mailbox) == 0) {
+            fetch_pending = 1;
+            body_loading = 1;
         } else {
             body_fetch_failed = 1;
-            free(loaded_body);
-            loaded_body = NULL;
             if (message_body_needs_refresh(message->body)) {
                 fallback_message = *message;
                 fallback_message.body[0] = '\0';
@@ -850,14 +928,76 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     if (body_fetch_failed) first_body_row++;
     size_t body_scroll = 0;
     size_t body_total = draw_message_screen(message, display_body,
-        first_body_row, body_fetch_failed, body_scroll, session->offline);
-    timeout(-1);
+        first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
+    timeout(fetch_pending ? 250 : -1);
     int key;
     for (;;) {
         key = getch();
+        if (fetch_pending) {
+            (void)pthread_mutex_lock(&message_fetch_task.mutex);
+            if (message_fetch_task.done && pthread_join(message_fetch_task.thread, NULL) == 0) {
+                int fetch_status = message_fetch_task.status;
+                MailMessage fetched = message_fetch_task.message;
+                loaded_body = message_fetch_task.body;
+                loaded_body_length = message_fetch_task.body_length;
+                message_fetch_task.body = NULL;
+                message_fetch_task.body_length = 0;
+                message_fetch_task.active = 0;
+                message_fetch_task.done = 0;
+                secure_clear(message_fetch_task.session.secret, sizeof(message_fetch_task.session.secret));
+                secure_clear(&message_fetch_task.message, sizeof(message_fetch_task.message));
+                message_fetch_task.error[0] = '\0';
+                (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+                fetch_pending = 0;
+                body_loading = 0;
+                if (fetch_status == 0 && !message_body_needs_refresh(fetched.body)) {
+                    loaded_message = fetched;
+                    message = &loaded_message;
+                    display_body = loaded_body;
+                    for (size_t i = 0; i < inbox_message_count; ++i) {
+                        if (inbox_messages[i].uid == message->uid) {
+                            inbox_messages[i] = loaded_message;
+                            if (!inbox_remote_search && inbox_uidvalidity != 0)
+                                (void)storage_messages_save_recent_mailbox(db, session->email,
+                                    inbox_mailbox, inbox_uidvalidity, inbox_messages, inbox_message_count);
+                            break;
+                        }
+                    }
+                } else {
+                    body_fetch_failed = 1;
+                    if (message_body_needs_refresh(message->body)) {
+                        fallback_message = *message;
+                        fallback_message.body[0] = '\0';
+                        message = &fallback_message;
+                        display_body = message->body;
+                    }
+                    if (loaded_body != NULL) {
+                        secure_clear(loaded_body, loaded_body_length);
+                        free(loaded_body);
+                        loaded_body = NULL;
+                    }
+                }
+                first_body_row = message->date[0] ? 7 : 6;
+                if (body_fetch_failed) first_body_row++;
+                body_scroll = 0;
+                body_total = draw_message_screen(message, display_body,
+                    first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
+                timeout(-1);
+            } else {
+                (void)pthread_mutex_unlock(&message_fetch_task.mutex);
+            }
+        }
         if (key == 27 || key == KEY_BACKSPACE || key == 127 || key == 'q' || key == 'Q') {
+            stop_message_fetch();
+            if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
             free(loaded_body);
             return;
+        }
+        if (fetch_pending && (key == 'r' || key == 'R' || key == 'f' || key == 'F' ||
+                              key == 'a' || key == 'A')) {
+            draw_notice(LINES - 2, _("Aguarde o carregamento do corpo antes de responder, encaminhar ou baixar anexos."));
+            refresh();
+            continue;
         }
         int scroll_direction = 0;
         int scroll_to_position = 0;
@@ -902,7 +1042,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             }
             if (body_scroll > maximum) body_scroll = maximum;
             body_total = draw_message_screen(message, display_body,
-                first_body_row, body_fetch_failed, body_scroll, session->offline);
+                first_body_row, body_fetch_failed, body_loading, body_scroll, session->offline);
             continue;
         }
         if (key == 'r' || key == 'R') {
@@ -932,7 +1072,9 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                     session->secret, session->oauth2, recipient, subject, body,
                     message->message_id);
             }
+            if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
             free(loaded_body);
+            stop_message_fetch();
             return;
         }
         if (key == 'f' || key == 'F') {
@@ -949,7 +1091,9 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                 message->from, message->date, message->subject, display_body);
             compose_message(db, &session->account, session->smtp_username,
                 session->secret, session->oauth2, "", subject, body, NULL);
+            if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
             free(loaded_body);
+            stop_message_fetch();
             return;
         }
         if (key == 'a' || key == 'A') {
@@ -980,7 +1124,9 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
                     (attachment_error[0] ? attachment_error : _("Não foi possível baixar os anexos.")));
             }
             refresh(); (void)getch();
+            if (loaded_body != NULL) secure_clear(loaded_body, loaded_body_length);
             free(loaded_body);
+            stop_message_fetch();
             return;
         }
     }

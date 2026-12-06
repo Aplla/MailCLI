@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9
+
+- Fetch full message bodies in a worker while keeping rendering, cache updates, and SQLite writes on the TUI thread.
+- Show cached content while refreshing and discard worker-owned results when the message view closes.
+
 ## 1.8
 
 - Run TUI remote IMAP searches in a background worker and apply results on the UI thread.
