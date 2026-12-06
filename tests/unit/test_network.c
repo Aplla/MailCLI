@@ -51,6 +51,32 @@ void test_network_sync_cancel_before_connect(void)
     assert(strstr(error, "cancelada") != NULL);
 }
 
+void test_network_smtp_cancel_before_connect(void)
+{
+    Account account = {"cancel@example.invalid", "cancel", "127.0.0.1", 993,
+        "127.0.0.1", 65534, MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS,
+        MAIL_SECURITY_IMPLICIT_TLS, "", ""};
+    atomic_bool cancel_requested = ATOMIC_VAR_INIT(1);
+    char error[128] = {0};
+    assert(network_smtp_send_full_cancelable(&account, "user", "synthetic-secret", 0,
+        "recipient@example.invalid", "cancel test", "body", NULL, NULL,
+        error, sizeof(error), &cancel_requested) != 0);
+    assert(error[0] != '\0');
+}
+
+void test_network_mailbox_list_cancel_before_connect(void)
+{
+    Account account = {"cancel@example.invalid", "cancel", "127.0.0.1", 993,
+        "127.0.0.1", 65534, MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS,
+        MAIL_SECURITY_IMPLICIT_TLS, "", ""};
+    atomic_bool cancel_requested = ATOMIC_VAR_INIT(1);
+    char mailboxes[2][256] = {{0}}, error[128] = {0};
+    size_t count = 0;
+    assert(network_imap_list_mailboxes_cancelable(&account, "user", "synthetic-secret", 0,
+        mailboxes, 2, &count, error, sizeof(error), &cancel_requested) != 0);
+    assert(count == 0 && error[0] != '\0');
+}
+
 void test_network_mail_buffer_limits(void)
 {
     size_t budget_used = 0;

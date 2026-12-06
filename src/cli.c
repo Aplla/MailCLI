@@ -22,6 +22,7 @@
 
 #include "network.h"
 #include "cli.h"
+#include "application.h"
 #include "oauth.h"
 #include "storage.h"
 #include "i18n.h"
@@ -52,7 +53,7 @@ static int cli_fprintf(FILE *stream, const char *format, ...)
 #define printf(...) cli_printf(__VA_ARGS__)
 #define fprintf(...) cli_fprintf(__VA_ARGS__)
 
-#define MAILCLI_VERSION "1.10.7"
+#define MAILCLI_VERSION "1.10.8"
 #define MAILCLI_BOX_INNER_WIDTH 77
 
 static int choose_oauth_login(void);
@@ -1452,8 +1453,9 @@ static int cli_folders_command(int argc, char **argv)
     int result = 1;
     if (argc != 3) { fputs("Uso: mailcli folders EMAIL\n", stderr); return 2; }
     if (cli_session_open(argv[2], &session, 1) != 0) { cli_session_close(&session); return 1; }
-    if (network_imap_list_mailboxes(&session.account, session.imap_user, session.secret,
-            session.oauth2, folders, 128, &count, error, sizeof(error)) == 0) {
+    if (mail_application_list_mailboxes(&session.account, session.imap_user,
+            session.secret, session.oauth2, folders, 128, &count,
+            error, sizeof(error), NULL) == 0) {
         int framed = unicode_ui_enabled();
         if (framed) box_open("PASTAS DA CONTA");
         for (size_t i = 0; i < count; ++i) {
@@ -1577,7 +1579,7 @@ static int cli_action_command(int argc, char **argv)
         else { fputs("Opção inválida para act.\n", stderr); return 2; }
     }
     if (cli_session_open(argv[2], &session, 1) != 0) { cli_session_close(&session); return 1; }
-    int result = network_imap_message_action_mailbox(&session.account, session.imap_user,
+    int result = mail_application_apply_action(&session.account, session.imap_user,
         session.secret, session.oauth2, mailbox, uid, action, error, sizeof(error));
     if (result == 0) print_notice("SUCESSO", "Ação aplicada no servidor.");
     else print_error_value("Não foi possível alterar a mensagem: ", error);
@@ -1794,9 +1796,11 @@ static int cli_send_command(int argc, char **argv, const char *preset_to,
     if (cli_session_open(argv[2], &session, 0) != 0) {
         cli_session_close(&session); wipe_buffer(body, sizeof(body)); wipe_buffer(final_body, sizeof(final_body)); return 1;
     }
-    result = network_smtp_send_full(&session.account, session.smtp_user, session.secret,
-        session.oauth2, recipient, subject, body_text, reply_id, attachment,
-        error, sizeof(error));
+    MailSendRequest request = {.account = &session.account, .username = session.smtp_user,
+        .secret = session.secret, .oauth2 = session.oauth2, .recipient = recipient,
+        .subject = subject, .body = body_text, .in_reply_to = reply_id,
+        .attachment = attachment};
+    result = mail_application_send(&request, error, sizeof(error));
     if (result == 0) {
         (void)storage_contact_save(session.db, session.email, recipient);
         (void)storage_draft_delete(session.db, session.email);
@@ -2922,7 +2926,7 @@ static int cli_batch_command(int argc, char **argv)
     if (fetched == 0) {
         for (size_t i = 0; i < count; ++i) {
             int match = all || message_matches_filters(&messages[i], &filter);
-            if (match && network_imap_message_action_mailbox(&session.account,
+            if (match && mail_application_apply_action(&session.account,
                     session.imap_user, session.secret, session.oauth2, mailbox,
                     messages[i].uid, action, error, sizeof(error)) == 0) {
                 changed++;

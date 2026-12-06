@@ -81,6 +81,10 @@ int network_imap_search_mailbox(const Account *account, const char *username, co
 int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
                                 int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
                                 char *error, size_t error_size);
+int network_imap_list_mailboxes_cancelable(const Account *account, const char *username,
+                                const char *secret, int oauth2, char mailboxes[][256],
+                                size_t capacity, size_t *count, char *error,
+                                size_t error_size, atomic_bool *cancel_requested);
 int network_imap_download_attachments(const Account *account, const char *username, const char *secret,
                                 int oauth2, const char *mailbox, unsigned long uid,
                                 const char *directory, char filenames[][256], size_t capacity,
@@ -92,14 +96,15 @@ int network_imap_export_message_eml(const Account *account, const char *username
 int network_smtp_send(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, char *error, size_t error_size);
-int network_smtp_send_threaded(const Account *account, const char *username, const char *secret,
-                               int oauth2, const char *recipient, const char *subject,
-                               const char *body, const char *in_reply_to,
-                               char *error, size_t error_size);
 int network_smtp_send_full(const Account *account, const char *username, const char *secret,
                            int oauth2, const char *recipient, const char *subject,
                            const char *body, const char *in_reply_to,
                            const char *attachment_path, char *error, size_t error_size);
+int network_smtp_send_full_cancelable(const Account *account, const char *username,
+                           const char *secret, int oauth2, const char *recipient,
+                           const char *subject, const char *body, const char *in_reply_to,
+                           const char *attachment_path, char *error, size_t error_size,
+                           atomic_bool *cancel_requested);
 int network_imap_message_action(const Account *account, const char *username, const char *secret,
                                int oauth2, unsigned long uid, MailMessageAction action,
                                char *error, size_t error_size);

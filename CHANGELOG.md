@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.8
+
+- Extract shared application use cases for SMTP sending, mailbox listing, and message actions; use them from CLI and TUI.
+- Keep SMTP composition responsive by returning to the TUI event loop while sends run in the background; process contacts, drafts, scheduled-send records, and notices on the UI thread.
+- Run remote mailbox listing in a cancelable worker and cancel/join mailbox-list and SMTP tasks during shutdown.
+- Add cancelable SMTP and mailbox-list network APIs and validation tests for the shared application boundary.
+
 ## 1.10.7
 
 - Validate MIME boundary placement and Base64/quoted-printable data; reject unsupported transfer encodings instead of silently truncating or copying them.

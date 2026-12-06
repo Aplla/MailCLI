@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 void test_provider_detection(void);
+void test_application_use_case_validation(void);
 void test_network_input_validation(void);
 void test_network_fetch_cache_validation(void);
 void test_network_remote_search_validation(void);
@@ -21,6 +22,8 @@ void test_network_mime_imap_wrapper(void);
 void test_network_imap_fetch_flags_parser(void);
 void test_network_apply_remote_flags(void);
 void test_network_sync_cancel_before_connect(void);
+void test_network_smtp_cancel_before_connect(void);
+void test_network_mailbox_list_cancel_before_connect(void);
 void test_network_mail_buffer_limits(void);
 void test_network_mime_fixtures(void);
 void test_network_mime_filename_parameters(void);
@@ -93,6 +96,7 @@ int main(void)
     Account account = {"dev@example.org", "Developer", "imap.example.org", 993, "smtp.example.org", 465,
                        MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, "", ""};
     test_provider_detection();
+    test_application_use_case_validation();
     test_network_input_validation();
     test_network_fetch_cache_validation();
     test_network_remote_search_validation();
@@ -106,6 +110,8 @@ int main(void)
     test_network_imap_fetch_flags_parser();
     test_network_apply_remote_flags();
     test_network_sync_cancel_before_connect();
+    test_network_smtp_cancel_before_connect();
+    test_network_mailbox_list_cancel_before_connect();
     test_network_mail_buffer_limits();
     test_network_mime_fixtures();
     test_network_mime_filename_parameters();

@@ -2201,9 +2201,10 @@ int network_imap_fetch_recent_cached(const Account *account, const char *usernam
         message_count, uidvalidity, error, error_size);
 }
 
-int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
-                                int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
-                                char *error, size_t error_size)
+int network_imap_list_mailboxes_cancelable(const Account *account, const char *username,
+                                const char *secret, int oauth2, char mailboxes[][256],
+                                size_t capacity, size_t *count, char *error,
+                                size_t error_size, atomic_bool *cancel_requested)
 {
     CURL *curl = NULL;
     MailBuffer response = {0};
@@ -2216,6 +2217,7 @@ int network_imap_list_mailboxes(const Account *account, const char *username, co
     if (!curl) { return -1; }
     if (configure_mail_transfer(curl, account, username, secret, oauth2, "INBOX",
             url, sizeof(url), error, error_size) != 0) goto list_fail;
+    if (configure_curl_cancellation(curl, cancel_requested) != 0) goto list_fail;
     if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "LIST \"\" \"*\"") != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
         curl_easy_perform(curl) != CURLE_OK || response.failed || !response.data) goto list_fail;
@@ -2245,6 +2247,14 @@ list_fail:
     free(response.data);
     curl_easy_cleanup(curl);
     return -1;
+}
+
+int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
+                                int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
+                                char *error, size_t error_size)
+{
+    return network_imap_list_mailboxes_cancelable(account, username, secret, oauth2,
+        mailboxes, capacity, count, error, error_size, NULL);
 }
 
 int network_imap_message_action_mailbox(const Account *account, const char *username, const char *secret,
@@ -2391,11 +2401,12 @@ static int append_base64(char *message, size_t capacity, size_t *message_length,
     return 0;
 }
 
-int network_smtp_send_full(const Account *account, const char *username, const char *secret,
+int network_smtp_send_full_cancelable(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, const char *in_reply_to,
                       const char *attachment_path,
-                      char *error, size_t error_size)
+                      char *error, size_t error_size,
+                      atomic_bool *cancel_requested)
 {
     CURL *curl = NULL;
     struct curl_slist *recipients = NULL;
@@ -2546,6 +2557,10 @@ int network_smtp_send_full(const Account *account, const char *username, const c
     } else SMTP_SETOPT(CURLOPT_PASSWORD, secret);
     if (account->smtp_security == MAIL_SECURITY_STARTTLS)
         SMTP_SETOPT(CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
+    if (configure_curl_cancellation(curl, cancel_requested) != 0) {
+        if (error && error_size) (void)snprintf(error, error_size, "Could not configure SMTP cancellation.");
+        goto smtp_cleanup;
+    }
     CURLcode code = curl_easy_perform(curl);
     if (code == CURLE_OK) result = 0;
     else if (error && error_size) (void)snprintf(error, error_size, "%s",
@@ -2572,19 +2587,21 @@ cleanup:
     return result;
 }
 
-int network_smtp_send_threaded(const Account *account, const char *username, const char *secret,
+int network_smtp_send_full(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, const char *in_reply_to,
+                      const char *attachment_path,
                       char *error, size_t error_size)
 {
-    return network_smtp_send_full(account, username, secret, oauth2, recipient,
-        subject, body, in_reply_to, NULL, error, error_size);
+    return network_smtp_send_full_cancelable(account, username, secret, oauth2,
+        recipient, subject, body, in_reply_to, attachment_path,
+        error, error_size, NULL);
 }
 
 int network_smtp_send(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, char *error, size_t error_size)
 {
-    return network_smtp_send_threaded(account, username, secret, oauth2, recipient,
-                                      subject, body, NULL, error, error_size);
+    return network_smtp_send_full(account, username, secret, oauth2, recipient,
+        subject, body, NULL, NULL, error, error_size);
 }

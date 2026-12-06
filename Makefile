@@ -7,7 +7,7 @@ LDFLAGS ?=
 LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlite3 libcurl json-c libsecret-1 openssl)
 LDLIBS += -pthread
 TARGET := build/mailcli
-SOURCES := src/main.c src/cli.c src/ui.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
+SOURCES := src/main.c src/cli.c src/ui.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 DEPFILES := $(OBJECTS:.o=.d)
 TEST_TARGET := build/test_storage
@@ -37,13 +37,13 @@ debug: clean $(TARGET)
 release: CFLAGS := -O2 -DNDEBUG -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
 release: clean $(TARGET)
 
-$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c include/storage.h include/provider.h include/network.h
+$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/storage.c src/provider.c src/network.c include/application.h include/storage.h include/provider.h include/network.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c src/storage.c src/provider.c src/network.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/storage.c src/provider.c src/network.c $(LDLIBS)
 
-$(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c include/cli.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
+$(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c include/cli.h include/application.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_offline.c src/cli.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
 		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
 		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize_with_client_secret \
 		-Wl,--wrap=oauth_login_mode_store -Wl,--wrap=oauth_credential_export \
@@ -51,9 +51,9 @@ $(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/storage.c src/pr
 		-Wl,--wrap=network_imap_authenticate \
 		-Wl,--wrap=network_imap_fetch_mailbox_cached
 
-$(TEST_TUI_TARGET): tests/unit/test_tui_offline.c src/ui.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
+$(TEST_TUI_TARGET): tests/unit/test_tui_offline.c src/ui.c src/cli.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_tui_offline.c src/cli.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_tui_offline.c src/cli.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
 		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
 		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize \
 		-Wl,--wrap=network_imap_authenticate -Wl,--wrap=network_imap_fetch_mailbox_cached_cancelable
