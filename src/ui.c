@@ -261,6 +261,24 @@ typedef struct {
 
 static InboxSyncTask inbox_sync_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int discard_result;
+    char owner_email[256];
+    char mailbox[256];
+    char query[128];
+    MailSession session;
+    int status;
+    size_t count;
+    char error[256];
+    MailMessage messages[MAILCLI_INBOX_LIMIT];
+} InboxSearchTask;
+
+static InboxSearchTask inbox_search_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -271,6 +289,7 @@ static int inbox_sync_is_active(void)
 
 static int session_refresh_token(sqlite3 *db, MailSession *session);
 static const char *smtp_error_summary(const char *error);
+static void stop_inbox_search(void);
 
 static size_t utf8_prefix(const char *text, int max_columns)
 {
@@ -1637,6 +1656,7 @@ static void update_inbox(sqlite3 *db, MailSession *session)
     }
     (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
     if (session_refresh_token(db, session) != 0) return;
+    stop_inbox_search();
 
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
     inbox_sync_task.session = *session;
@@ -2195,44 +2215,69 @@ static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbo
     update_inbox(db, session);
 }
 
-static void search_remote_mailbox(sqlite3 *db, MailSession *session)
+static void *inbox_search_worker(void *context)
 {
-    if (session->offline) {
-        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
-        refresh(); (void)getch();
+    InboxSearchTask *task = context;
+    task->status = network_imap_search_mailbox(&task->session.account,
+        task->session.imap_username, task->session.secret, task->session.oauth2,
+        task->mailbox, task->query, task->messages, MAILCLI_INBOX_LIMIT,
+        &task->count, task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int inbox_search_is_active(void)
+{
+    (void)pthread_mutex_lock(&inbox_search_task.mutex);
+    int active = inbox_search_task.active;
+    (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+    return active;
+}
+
+static void poll_inbox_search(MailSession *session)
+{
+    (void)pthread_mutex_lock(&inbox_search_task.mutex);
+    if (!inbox_search_task.active || !inbox_search_task.done) {
+        (void)pthread_mutex_unlock(&inbox_search_task.mutex);
         return;
     }
-    MailMessage *results = calloc(MAILCLI_INBOX_LIMIT, sizeof(*results));
-    size_t count = 0;
-    char error[256] = {0};
-    if (results == NULL) {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Memória insuficiente para a busca remota."));
-        inbox_notice_until = time(NULL) + 5;
+    if (pthread_join(inbox_search_task.thread, NULL) != 0) {
+        (void)pthread_mutex_unlock(&inbox_search_task.mutex);
         return;
     }
-    if (inbox_search[0] == '\0') {
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Digite um termo com / antes de buscar no servidor."));
-        inbox_notice_until = time(NULL) + 4;
-        free(results);
+    int discard = inbox_search_task.discard_result;
+    int status = inbox_search_task.status;
+    size_t count = inbox_search_task.count;
+    char owner_email[sizeof(inbox_search_task.owner_email)];
+    char mailbox[sizeof(inbox_search_task.mailbox)];
+    char query[sizeof(inbox_search_task.query)];
+    char error[sizeof(inbox_search_task.error)];
+    (void)snprintf(owner_email, sizeof(owner_email), "%s", inbox_search_task.owner_email);
+    (void)snprintf(mailbox, sizeof(mailbox), "%s", inbox_search_task.mailbox);
+    (void)snprintf(query, sizeof(query), "%s", inbox_search_task.query);
+    (void)snprintf(error, sizeof(error), "%s", inbox_search_task.error);
+    int same_session = session != NULL && session->active &&
+        strcasecmp(session->email, owner_email) == 0 &&
+        strcasecmp(inbox_mailbox, mailbox) == 0 && strcmp(inbox_search, query) == 0;
+    if (!discard && same_session && count <= MAILCLI_INBOX_LIMIT)
+        memcpy(inbox_messages, inbox_search_task.messages, count * sizeof(inbox_messages[0]));
+    inbox_search_task.active = 0;
+    inbox_search_task.done = 0;
+    secure_clear(inbox_search_task.session.secret, sizeof(inbox_search_task.session.secret));
+    secure_clear(inbox_search_task.messages, sizeof(inbox_search_task.messages));
+    inbox_search_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+
+    if (discard || !same_session) return;
+    if (status != 0 || count > MAILCLI_INBOX_LIMIT) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
+            error[0] ? error : _("A busca remota não foi concluída."));
+        inbox_notice_until = time(NULL) + 8;
+        secure_clear(error, sizeof(error));
         return;
     }
-    if (session_refresh_token(db, session) != 0) { free(results); return; }
-    stop_inbox_sync();
-    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Buscando mensagens no servidor…"));
-    inbox_notice_until = time(NULL) + 30;
-    draw_screen(LINES, COLS, (int)registered_account_count);
-    draw_notice(LINES - 2, inbox_notice);
-    refresh();
-    if (network_imap_search_mailbox(&session->account, session->imap_username,
-            session->secret, session->oauth2, inbox_mailbox, inbox_search,
-            results, MAILCLI_INBOX_LIMIT, &count, error, sizeof(error)) != 0) {
-        draw_notice(LINES - 2, error[0] ? error : _("A busca remota não foi concluída."));
-        refresh();
-        free(results);
-        return;
-    }
-    memcpy(inbox_messages, results, count * sizeof(*results));
-    free(results);
     inbox_message_count = count;
     inbox_all_categories = 1;
     inbox_remote_search = 1;
@@ -2241,6 +2286,77 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     rebuild_inbox_view();
     (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu resultado(s) encontrados no servidor."), count);
     inbox_notice_until = time(NULL) + 5;
+    secure_clear(error, sizeof(error));
+}
+
+static void stop_inbox_search(void)
+{
+    (void)pthread_mutex_lock(&inbox_search_task.mutex);
+    int active = inbox_search_task.active;
+    pthread_t thread = inbox_search_task.thread;
+    if (active) inbox_search_task.discard_result = 1;
+    (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+    if (!active || pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&inbox_search_task.mutex);
+    inbox_search_task.active = 0;
+    inbox_search_task.done = 0;
+    secure_clear(inbox_search_task.session.secret, sizeof(inbox_search_task.session.secret));
+    secure_clear(inbox_search_task.messages, sizeof(inbox_search_task.messages));
+    inbox_search_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+}
+
+static void search_remote_mailbox(sqlite3 *db, MailSession *session)
+{
+    if (session->offline) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Esta operação exige conexão; o modo offline continua sem rede."));
+        inbox_notice_until = time(NULL) + 5;
+        return;
+    }
+    if (inbox_search[0] == '\0') {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Digite um termo com / antes de buscar no servidor."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
+    if (inbox_search_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("A busca remota já está em andamento."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
+    if (session_refresh_token(db, session) != 0) return;
+    stop_inbox_sync();
+    (void)pthread_mutex_lock(&inbox_search_task.mutex);
+    inbox_search_task.session = *session;
+    inbox_search_task.session.account.email = inbox_search_task.session.email;
+    inbox_search_task.session.account.display_name = inbox_search_task.session.email;
+    inbox_search_task.session.account.imap_host = inbox_search_task.session.imap_host;
+    inbox_search_task.session.account.smtp_host = inbox_search_task.session.smtp_host;
+    inbox_search_task.session.account.tls_ca_file = inbox_search_task.session.ca_file;
+    inbox_search_task.session.account.oauth_client_id = inbox_search_task.session.oauth_client_id;
+    (void)snprintf(inbox_search_task.owner_email, sizeof(inbox_search_task.owner_email), "%s", session->email);
+    (void)snprintf(inbox_search_task.mailbox, sizeof(inbox_search_task.mailbox), "%s", inbox_mailbox);
+    (void)snprintf(inbox_search_task.query, sizeof(inbox_search_task.query), "%s", inbox_search);
+    inbox_search_task.status = -1;
+    inbox_search_task.count = 0;
+    inbox_search_task.error[0] = '\0';
+    inbox_search_task.done = 0;
+    inbox_search_task.discard_result = 0;
+    inbox_search_task.active = 1;
+    int thread_result = pthread_create(&inbox_search_task.thread, NULL,
+        inbox_search_worker, &inbox_search_task);
+    if (thread_result != 0) {
+        inbox_search_task.active = 0;
+        secure_clear(inbox_search_task.session.secret, sizeof(inbox_search_task.session.secret));
+        (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Não foi possível iniciar a busca remota."));
+        inbox_notice_until = time(NULL) + 6;
+        return;
+    }
+    (void)pthread_mutex_unlock(&inbox_search_task.mutex);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Buscando mensagens no servidor em segundo plano…"));
+    inbox_notice_until = time(NULL) + 30;
 }
 
 static int ui_prompt(const char *label, char *value, size_t capacity)
@@ -2986,6 +3102,7 @@ int ui_run(void)
     while (running) {
         timeout(1000);
         poll_inbox_sync(db, session.active ? &session : NULL);
+        poll_inbox_search(session.active ? &session : NULL);
         getmaxyx(stdscr, rows, cols);
         if (session.active) draw_screen(rows, cols, account_count);
         else draw_login_screen(rows, cols);
@@ -2994,7 +3111,8 @@ int ui_run(void)
             show_tui_help(session.active);
             continue;
         }
-        if (session.active && !session.offline && !inbox_remote_search && time(NULL) >= next_background_sync) {
+        if (session.active && !session.offline && !inbox_remote_search &&
+            !inbox_search_is_active() && time(NULL) >= next_background_sync) {
             next_background_sync = time(NULL) + 120;
             update_inbox(db, &session);
             continue;
@@ -3019,6 +3137,7 @@ int ui_run(void)
             }
         } else if (tui_key_pressed(key, 2)) {
             stop_inbox_sync();
+            stop_inbox_search();
             clear_session(&session);
             secure_clear(inbox_messages, sizeof(inbox_messages));
             inbox_loaded = 0;
@@ -3130,6 +3249,7 @@ int ui_run(void)
         }
     }
     stop_inbox_sync();
+    stop_inbox_search();
     endwin();
     clear_session(&session);
     secure_clear(inbox_messages, sizeof(inbox_messages));

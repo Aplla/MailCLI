@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8
+
+- Run TUI remote IMAP searches in a background worker and apply results on the UI thread.
+- Discard stale results when the account, mailbox, or search query changes.
+
 ## 1.7
 
 - Bound MIME multipart boundary and separator searches to the supplied payload lengths, including attachment parsing.
