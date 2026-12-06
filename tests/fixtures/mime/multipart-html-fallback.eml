@@ -1,0 +1,15 @@
+From: sender@example.invalid
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="fallback-boundary"
+
+--fallback-boundary
+Content-Type: text/calendar; charset=UTF-8
+
+BEGIN:VCALENDAR
+VERSION:2.0
+END:VCALENDAR
+--fallback-boundary
+Content-Type: text/html; charset=UTF-8
+
+<html><body><p>HTML fallback body.</p></body></html>
+--fallback-boundary--

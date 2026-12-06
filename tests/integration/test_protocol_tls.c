@@ -10,11 +10,13 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -65,6 +67,23 @@ static int ssl_read_line(SSL *ssl, char *line, size_t capacity)
 
 static void imap_serve(SSL *ssl, const TestServer *server)
 {
+    static const char attachment_message[] =
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: multipart/mixed; boundary=\"mailcli-test\"\r\n\r\n"
+        "--mailcli-test\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        "Anexos de teste\r\n"
+        "--mailcli-test\r\n"
+        "Content-Type: text/plain; name=\"first.txt\"\r\n"
+        "Content-Disposition: attachment; filename=\"first.txt\"\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n"
+        "SGVsbG8=\r\n"
+        "--mailcli-test\r\n"
+        "Content-Type: text/plain; name=\"second.txt\"\r\n"
+        "Content-Disposition: attachment; filename=\"second.txt\"\r\n"
+        "Content-Transfer-Encoding: 7bit\r\n\r\n"
+        "World\r\n"
+        "--mailcli-test--\r\n";
     char line[2048], tag[32];
     if (server->malformed_greeting) {
         (void)ssl_write_all(ssl, "not an IMAP greeting\r\n");
@@ -105,9 +124,23 @@ static void imap_serve(SSL *ssl, const TestServer *server)
             (void)snprintf(response, sizeof(response),
                 "* STATUS \"INBOX\" (UIDVALIDITY 4242)\r\n%s OK status complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode && strstr(line, " SELECT ") != NULL) {
+            char response[160];
+            (void)snprintf(response, sizeof(response),
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 4242] selected\r\n%s OK select complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "UID SEARCH UNDELETED") != NULL) {
             char response[96];
             (void)snprintf(response, sizeof(response), "* SEARCH 10\r\n%s OK search complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode == 2 && strstr(line, "UID FETCH ") != NULL &&
+                   strstr(line, "BODY.PEEK[]") != NULL) {
+            char response[128];
+            (void)snprintf(response, sizeof(response), "* 1 FETCH (UID 10 BODY[] {%zu}\r\n",
+                sizeof(attachment_message) - 1U);
+            if (ssl_write_all(ssl, response) != 0 ||
+                ssl_write_all(ssl, attachment_message) != 0) return;
+            (void)snprintf(response, sizeof(response), ")\r\n%s OK fetch complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "UID FETCH ") != NULL &&
                    strstr(line, "(UID FLAGS)") != NULL) {
@@ -162,6 +195,12 @@ static void smtp_serve(SSL *ssl, const TestServer *server)
         if (strncasecmp(line, "EHLO ", 5) == 0 || strncasecmp(line, "HELO ", 5) == 0) {
             if (ssl_write_all(ssl, "250-localhost\r\n250 AUTH PLAIN LOGIN\r\n") != 0) return;
         } else if (strncasecmp(line, "AUTH PLAIN", 10) == 0) {
+            const char *initial_response = line + 10;
+            while (*initial_response == ' ' || *initial_response == '\t') initial_response++;
+            if (*initial_response == '\r' || *initial_response == '\n' || *initial_response == '\0') {
+                if (ssl_write_all(ssl, "334 \r\n") != 0 ||
+                    ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+            }
             if (ssl_write_all(ssl, server->reject_auth
                     ? "535 5.7.8 authentication rejected\r\n"
                     : "235 2.7.0 authentication successful\r\n") != 0) return;
@@ -310,6 +349,9 @@ static void run_auth_case(TestProtocol protocol, int reject_auth, int trust_cert
         ? network_imap_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error))
         : network_smtp_authenticate(&account, "test-user", "test-password", 0, error, sizeof(error));
     assert(pthread_join(thread, NULL) == 0);
+    if (trust_certificate && !reject_auth && result != 0)
+        fprintf(stderr, "%s trusted-certificate auth failed: %s\n",
+            protocol == TEST_IMAP ? "IMAP" : "SMTP", error);
     if (!trust_certificate || reject_auth) assert(result != 0);
     else assert(result == 0);
     if (reject_auth) assert(error[0] != '\0');
@@ -379,6 +421,8 @@ static void run_sync_flags_case(int remote_read, int remote_starred,
         0, "INBOX", cached, 1, 4242, messages, 1, &count, &uidvalidity,
         error, sizeof(error));
     assert(pthread_join(thread, NULL) == 0);
+    if (result != 0)
+        fprintf(stderr, "IMAP flag sync failed: %s\n", error);
     assert(result == 0 && count == 1 && uidvalidity == 4242);
     assert(messages[0].uid == 10);
     assert(messages[0].is_read == remote_read && messages[0].is_starred == remote_starred);
@@ -408,13 +452,73 @@ static void run_oversized_flags_response_case(const char *certificate_path,
     assert(strstr(error, "FETCH FLAGS") != NULL);
 }
 
+static void run_attachment_download_case(const char *certificate_path,
+                                         const char *key_path,
+                                         const char *directory,
+                                         int create_collision)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 2, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char first_path[512], second_path[512];
+    (void)snprintf(first_path, sizeof(first_path), "%s/10-1-first.txt", directory);
+    (void)snprintf(second_path, sizeof(second_path), "%s/10-2-second.txt", directory);
+    if (create_collision) {
+        FILE *existing = fopen(second_path, "wb");
+        assert(existing != NULL);
+        assert(fputs("keep", existing) >= 0);
+        assert(fclose(existing) == 0);
+    }
+
+    char filenames[4][256] = {{0}};
+    size_t count = 0;
+    char error[256] = {0};
+    int result = network_imap_download_attachments(&account, "test-user", "test-password",
+        0, "INBOX", 10, directory, filenames, 4, &count, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    if (create_collision) {
+        assert(result != 0 && count == 0 && error[0] != '\0');
+        assert(access(first_path, F_OK) != 0);
+        FILE *existing = fopen(second_path, "rb");
+        assert(existing != NULL);
+        char content[8] = {0};
+        assert(fread(content, 1, 4, existing) == 4);
+        assert(fclose(existing) == 0);
+        assert(strcmp(content, "keep") == 0);
+        assert(unlink(second_path) == 0);
+    } else {
+        assert(result == 0 && count == 2);
+        assert(strcmp(filenames[0], "first.txt") == 0);
+        assert(strcmp(filenames[1], "second.txt") == 0);
+        FILE *first = fopen(first_path, "rb");
+        FILE *second = fopen(second_path, "rb");
+        assert(first != NULL && second != NULL);
+        char first_content[16] = {0}, second_content[16] = {0};
+        assert(fread(first_content, 1, sizeof(first_content) - 1, first) == 5);
+        assert(fread(second_content, 1, sizeof(second_content) - 1, second) == 5);
+        assert(fclose(first) == 0 && fclose(second) == 0);
+        assert(strcmp(first_content, "Hello") == 0);
+        assert(strcmp(second_content, "World") == 0);
+        assert(unlink(first_path) == 0 && unlink(second_path) == 0);
+    }
+}
+
 int main(void)
 {
+    (void)signal(SIGPIPE, SIG_IGN);
     char directory[] = "/tmp/mailcli-protocol-test-XXXXXX";
     assert(mkdtemp(directory) != NULL);
     char certificate_path[512], key_path[512];
     (void)snprintf(certificate_path, sizeof(certificate_path), "%s/cert.pem", directory);
     (void)snprintf(key_path, sizeof(key_path), "%s/key.pem", directory);
+    char attachment_directory[512];
+    (void)snprintf(attachment_directory, sizeof(attachment_directory), "%s/attachments", directory);
+    assert(mkdir(attachment_directory, S_IRWXU) == 0);
     create_test_certificate(certificate_path, key_path);
     run_auth_case(TEST_IMAP, 0, 1, certificate_path, key_path);
     run_auth_case(TEST_IMAP, 1, 1, certificate_path, key_path);
@@ -430,7 +534,10 @@ int main(void)
     run_sync_flags_case(0, 0, certificate_path, key_path);
     run_sync_flags_case(1, 0, certificate_path, key_path);
     run_oversized_flags_response_case(certificate_path, key_path);
+    run_attachment_download_case(certificate_path, key_path, attachment_directory, 0);
+    run_attachment_download_case(certificate_path, key_path, attachment_directory, 1);
     if (loopback_unavailable) {
+        assert(rmdir(attachment_directory) == 0);
         (void)unlink(certificate_path);
         (void)unlink(key_path);
         (void)rmdir(directory);
@@ -439,7 +546,8 @@ int main(void)
     }
     assert(unlink(certificate_path) == 0);
     assert(unlink(key_path) == 0);
+    assert(rmdir(attachment_directory) == 0);
     assert(rmdir(directory) == 0);
-    puts("IMAP/SMTP TLS authentication integration tests passed");
+    puts("IMAP/SMTP TLS protocol integration tests passed");
     return 0;
 }

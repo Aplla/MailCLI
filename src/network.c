@@ -730,7 +730,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
                         if (extract_mime_part(start, part_header_length, part_body,
                                 part_body_length, output, capacity, depth + 1, html_part)) return 1;
                     }
-                    part = next + delimiter_length;
+                    part = next;
                 }
             }
         }
@@ -1204,6 +1204,20 @@ static int write_attachment_file(const char *directory, unsigned long uid, const
     return 0;
 }
 
+static void remove_saved_attachments(const char *directory, unsigned long uid,
+                                    char filenames[][256], size_t *count)
+{
+    if (filenames == NULL || count == NULL) return;
+    for (size_t i = 0; i < *count; ++i) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/%lu-%zu-%s",
+            directory, uid, i + 1, filenames[i]);
+        if (n >= 0 && (size_t)n < sizeof(path)) (void)unlink(path);
+        filenames[i][0] = '\0';
+    }
+    *count = 0;
+}
+
 static int save_mime_attachments(const char *headers, size_t header_length,
                                  const char *payload, size_t payload_length,
                                  const char *directory, unsigned long uid,
@@ -1257,10 +1271,11 @@ static int save_mime_attachments(const char *headers, size_t header_length,
                 size_t part_headers = (size_t)(split - start);
                 size_t part_body_size = (size_t)(next - part_body);
                 while (part_body_size > 0 && (part_body[part_body_size - 1] == '\r' || part_body[part_body_size - 1] == '\n')) part_body_size--;
-                (void)save_mime_attachments(start, part_headers, part_body, part_body_size,
-                    directory, uid, filenames, capacity, count, depth + 1);
+                if (save_mime_attachments(start, part_headers, part_body, part_body_size,
+                        directory, uid, filenames, capacity, count, depth + 1) != 0)
+                    return -1;
             }
-            part = next + delimiter_length;
+            part = next;
         }
         return 0;
     }
@@ -1316,9 +1331,12 @@ int network_imap_download_attachments(const Account *account, const char *userna
     size_t separator_size = 4;
     if (!separator) { separator = memmem(raw, raw_length, "\n\n", 2); separator_size = 2; }
     if (!separator || (size_t)(separator - raw) + separator_size > raw_length) goto attachment_fail;
-    (void)save_mime_attachments(raw, (size_t)(separator - raw), separator + separator_size,
-        raw_length - (size_t)(separator + separator_size - raw), directory, uid,
-        filenames, capacity, count, 0);
+    if (save_mime_attachments(raw, (size_t)(separator - raw), separator + separator_size,
+            raw_length - (size_t)(separator + separator_size - raw), directory, uid,
+            filenames, capacity, count, 0) != 0) {
+        remove_saved_attachments(directory, uid, filenames, count);
+        goto attachment_fail;
+    }
     if (*count == 0) goto no_attachments;
     free(response.data);
     curl_easy_cleanup(curl);

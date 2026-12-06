@@ -112,6 +112,11 @@ void test_network_mime_fixtures(void)
     assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
     assert(strcmp(output, "Ol\xc3\xa1\nA & B") == 0);
     free(raw);
+
+    raw_length = read_fixture("tests/fixtures/mime/multipart-html-fallback.eml", &raw);
+    assert(network_extract_text_body(raw, raw_length, output, sizeof(output)) > 0);
+    assert(strcmp(output, "HTML fallback body.") == 0);
+    free(raw);
 }
 
 void test_network_mime_filename_parameters(void)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.5
+
+- Process the first MIME part in multipart bodies and attachment lists instead of skipping to the following boundary.
+- Propagate attachment write failures and remove files created by the same download operation when any attachment fails.
+- Extend the local IMAP/TLS integration server to verify multipart attachment downloads and rollback when a destination filename already exists.
+
 ## 1.10.4
 
 - Treat protocol integration tests that return 77 because loopback sockets are unavailable as skipped, while preserving failures for other nonzero results.
