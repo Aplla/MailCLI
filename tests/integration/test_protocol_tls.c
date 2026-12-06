@@ -33,6 +33,10 @@ typedef struct {
     int remote_read;
     int remote_starred;
     int oversized_flags;
+    int smtp_send_mode;
+    int reject_recipient;
+    int reject_data;
+    char received_message[16384];
     const char *certificate_path;
     const char *key_path;
 } TestServer;
@@ -182,7 +186,7 @@ static void imap_serve(SSL *ssl, const TestServer *server)
     }
 }
 
-static void smtp_serve(SSL *ssl, const TestServer *server)
+static void smtp_serve(SSL *ssl, TestServer *server)
 {
     char line[2048];
     if (server->malformed_greeting) {
@@ -217,6 +221,28 @@ static void smtp_serve(SSL *ssl, const TestServer *server)
         } else if (strncasecmp(line, "QUIT", 4) == 0) {
             (void)ssl_write_all(ssl, "221 2.0.0 bye\r\n");
             return;
+        } else if (server->smtp_send_mode && strncasecmp(line, "MAIL FROM:", 10) == 0) {
+            if (ssl_write_all(ssl, "250 2.1.0 sender accepted\r\n") != 0) return;
+        } else if (server->smtp_send_mode && strncasecmp(line, "RCPT TO:", 8) == 0) {
+            if (ssl_write_all(ssl, server->reject_recipient
+                    ? "550 5.1.1 recipient rejected\r\n"
+                    : "250 2.1.5 recipient accepted\r\n") != 0) return;
+        } else if (server->smtp_send_mode && strncasecmp(line, "DATA", 4) == 0) {
+            if (server->reject_data) {
+                if (ssl_write_all(ssl, "554 5.6.0 message rejected\r\n") != 0) return;
+                continue;
+            }
+            if (ssl_write_all(ssl, "354 end with <CRLF>.<CRLF>\r\n") != 0) return;
+            size_t used = 0;
+            while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
+                if (strcmp(line, ".\r\n") == 0 || strcmp(line, ".\n") == 0) break;
+                size_t line_length = strlen(line);
+                if (line_length >= sizeof(server->received_message) - used) return;
+                memcpy(server->received_message + used, line, line_length);
+                used += line_length;
+                server->received_message[used] = '\0';
+            }
+            if (ssl_write_all(ssl, "250 2.0.0 message accepted\r\n") != 0) return;
         } else if (ssl_write_all(ssl, "250 2.0.0 accepted\r\n") != 0) return;
     }
 }
@@ -508,6 +534,42 @@ static void run_attachment_download_case(const char *certificate_path,
     }
 }
 
+static void run_smtp_send_case(const char *certificate_path, const char *key_path,
+                               const char *attachment_path,
+                               int reject_recipient, int reject_data)
+{
+    TestServer server = {.smtp_send_mode = 1,
+        .reject_recipient = reject_recipient, .reject_data = reject_data};
+    pthread_t thread;
+    if (start_server(&server, TEST_SMTP, 0, 0, 0, 0, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"sender@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char error[256] = {0};
+    int result = network_smtp_send_full(&account, "test-user", "test-password", 0,
+        "recipient@example.invalid", "SMTP integration test",
+        "First line\nSecond line", NULL, attachment_path, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    if (reject_recipient || reject_data) {
+        assert(result != 0 && error[0] != '\0');
+        if (reject_recipient) assert(server.received_message[0] == '\0');
+    } else {
+        assert(result == 0);
+        assert(strstr(server.received_message, "From: <sender@example.invalid>\r\n") != NULL);
+        assert(strstr(server.received_message, "To: <recipient@example.invalid>\r\n") != NULL);
+        assert(strstr(server.received_message, "Subject: SMTP integration test\r\n") != NULL);
+        assert(strstr(server.received_message, "First line\r\nSecond line\r\n") != NULL);
+        if (attachment_path != NULL) {
+            assert(strstr(server.received_message, "Content-Type: multipart/mixed;") != NULL);
+            assert(strstr(server.received_message,
+                "Content-Disposition: attachment; filename=\"smtp-test.txt\"") != NULL);
+            assert(strstr(server.received_message, "SGVsbG8gYXR0YWNobWVudA==") != NULL);
+        }
+    }
+}
+
 int main(void)
 {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -519,6 +581,12 @@ int main(void)
     char attachment_directory[512];
     (void)snprintf(attachment_directory, sizeof(attachment_directory), "%s/attachments", directory);
     assert(mkdir(attachment_directory, S_IRWXU) == 0);
+    char smtp_attachment_path[512];
+    (void)snprintf(smtp_attachment_path, sizeof(smtp_attachment_path), "%s/smtp-test.txt", directory);
+    FILE *smtp_attachment = fopen(smtp_attachment_path, "wb");
+    assert(smtp_attachment != NULL);
+    assert(fputs("Hello attachment", smtp_attachment) >= 0);
+    assert(fclose(smtp_attachment) == 0);
     create_test_certificate(certificate_path, key_path);
     run_auth_case(TEST_IMAP, 0, 1, certificate_path, key_path);
     run_auth_case(TEST_IMAP, 1, 1, certificate_path, key_path);
@@ -536,7 +604,12 @@ int main(void)
     run_oversized_flags_response_case(certificate_path, key_path);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 0);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 1);
+    run_smtp_send_case(certificate_path, key_path, NULL, 0, 0);
+    run_smtp_send_case(certificate_path, key_path, NULL, 1, 0);
+    run_smtp_send_case(certificate_path, key_path, NULL, 0, 1);
+    run_smtp_send_case(certificate_path, key_path, smtp_attachment_path, 0, 0);
     if (loopback_unavailable) {
+        assert(unlink(smtp_attachment_path) == 0);
         assert(rmdir(attachment_directory) == 0);
         (void)unlink(certificate_path);
         (void)unlink(key_path);
@@ -546,6 +619,7 @@ int main(void)
     }
     assert(unlink(certificate_path) == 0);
     assert(unlink(key_path) == 0);
+    assert(unlink(smtp_attachment_path) == 0);
     assert(rmdir(attachment_directory) == 0);
     assert(rmdir(directory) == 0);
     puts("IMAP/SMTP TLS protocol integration tests passed");

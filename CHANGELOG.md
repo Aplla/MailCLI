@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.6
+
+- Exercise SMTP message delivery against the local TLS server, including successful delivery and explicit recipient/DATA rejection.
+- Verify the transmitted message headers, normalized body, multipart attachment headers, and Base64 attachment content.
+
 ## 1.10.5
 
 - Process the first MIME part in multipart bodies and attachment lists instead of skipping to the following boundary.
