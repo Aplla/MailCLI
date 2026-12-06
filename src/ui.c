@@ -334,6 +334,23 @@ typedef struct {
 
 static AttachmentDownloadTask attachment_download_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int status;
+    MailSession session;
+    char recipient[256];
+    char subject[513];
+    char body[8193];
+    char in_reply_to[256];
+    char attachment[512];
+    char error[256];
+} SmtpSendTask;
+
+static SmtpSendTask smtp_send_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -1290,6 +1307,114 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
     }
 }
 
+static void *smtp_send_worker(void *context)
+{
+    SmtpSendTask *task = context;
+    task->status = network_smtp_send_full(&task->session.account,
+        task->session.smtp_username, task->session.secret, task->session.oauth2,
+        task->recipient, task->subject, task->body, task->in_reply_to,
+        task->attachment, task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int smtp_send_background(Account *account, const char *username,
+                                const char *secret, int oauth2,
+                                const char *recipient, const char *subject,
+                                const char *body, const char *in_reply_to,
+                                const char *attachment, char *error,
+                                size_t error_size)
+{
+    static const char *const spinner[] = {"|", "/", "-", "\\"};
+    (void)pthread_mutex_lock(&smtp_send_task.mutex);
+    if (smtp_send_task.active) {
+        (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "%s", "An SMTP send is already in progress.");
+        return -1;
+    }
+    memset(&smtp_send_task.session, 0, sizeof(smtp_send_task.session));
+    smtp_send_task.session.account = *account;
+    (void)snprintf(smtp_send_task.session.email, sizeof(smtp_send_task.session.email), "%s",
+        account->email != NULL ? account->email : "");
+    (void)snprintf(smtp_send_task.session.imap_host, sizeof(smtp_send_task.session.imap_host), "%s",
+        account->imap_host != NULL ? account->imap_host : "");
+    (void)snprintf(smtp_send_task.session.smtp_host, sizeof(smtp_send_task.session.smtp_host), "%s",
+        account->smtp_host != NULL ? account->smtp_host : "");
+    (void)snprintf(smtp_send_task.session.ca_file, sizeof(smtp_send_task.session.ca_file), "%s",
+        account->tls_ca_file != NULL ? account->tls_ca_file : "");
+    (void)snprintf(smtp_send_task.session.oauth_client_id, sizeof(smtp_send_task.session.oauth_client_id), "%s",
+        account->oauth_client_id != NULL ? account->oauth_client_id : "");
+    smtp_send_task.session.account.email = smtp_send_task.session.email;
+    smtp_send_task.session.account.display_name = smtp_send_task.session.email;
+    smtp_send_task.session.account.imap_host = smtp_send_task.session.imap_host;
+    smtp_send_task.session.account.smtp_host = smtp_send_task.session.smtp_host;
+    smtp_send_task.session.account.tls_ca_file = smtp_send_task.session.ca_file;
+    smtp_send_task.session.account.oauth_client_id = smtp_send_task.session.oauth_client_id;
+    (void)snprintf(smtp_send_task.session.smtp_username,
+        sizeof(smtp_send_task.session.smtp_username), "%s", username);
+    (void)snprintf(smtp_send_task.session.secret, sizeof(smtp_send_task.session.secret), "%s", secret);
+    smtp_send_task.session.oauth2 = oauth2;
+    (void)snprintf(smtp_send_task.recipient, sizeof(smtp_send_task.recipient), "%s", recipient);
+    (void)snprintf(smtp_send_task.subject, sizeof(smtp_send_task.subject), "%s", subject);
+    (void)snprintf(smtp_send_task.body, sizeof(smtp_send_task.body), "%s", body);
+    (void)snprintf(smtp_send_task.in_reply_to, sizeof(smtp_send_task.in_reply_to), "%s",
+        in_reply_to != NULL ? in_reply_to : "");
+    (void)snprintf(smtp_send_task.attachment, sizeof(smtp_send_task.attachment), "%s",
+        attachment != NULL ? attachment : "");
+    smtp_send_task.error[0] = '\0';
+    smtp_send_task.status = -1;
+    smtp_send_task.done = 0;
+    smtp_send_task.active = 1;
+    if (pthread_create(&smtp_send_task.thread, NULL, smtp_send_worker, &smtp_send_task) != 0) {
+        smtp_send_task.active = 0;
+        secure_clear(&smtp_send_task.session, sizeof(smtp_send_task.session));
+        secure_clear(smtp_send_task.recipient, sizeof(smtp_send_task.recipient));
+        secure_clear(smtp_send_task.subject, sizeof(smtp_send_task.subject));
+        secure_clear(smtp_send_task.body, sizeof(smtp_send_task.body));
+        (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+        if (error != NULL && error_size > 0)
+            (void)snprintf(error, error_size, "%s", "Could not start the SMTP worker.");
+        return -1;
+    }
+    (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+
+    size_t frame = 0;
+    timeout(250);
+    for (;;) {
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+        if (rows > 1 && cols > 4) {
+            move(rows - 2, 0);
+            clrtoeol();
+            mvprintw(rows - 2, 2, _("Enviando mensagem ao servidor SMTP… %s"), spinner[frame++ % 4]);
+            refresh();
+        }
+        (void)getch();
+        (void)pthread_mutex_lock(&smtp_send_task.mutex);
+        if (smtp_send_task.done && pthread_join(smtp_send_task.thread, NULL) == 0) {
+            int status = smtp_send_task.status;
+            if (error != NULL && error_size > 0)
+                (void)snprintf(error, error_size, "%.255s", smtp_send_task.error);
+            smtp_send_task.active = 0;
+            smtp_send_task.done = 0;
+            secure_clear(&smtp_send_task.session, sizeof(smtp_send_task.session));
+            secure_clear(smtp_send_task.recipient, sizeof(smtp_send_task.recipient));
+            secure_clear(smtp_send_task.subject, sizeof(smtp_send_task.subject));
+            secure_clear(smtp_send_task.body, sizeof(smtp_send_task.body));
+            secure_clear(smtp_send_task.in_reply_to, sizeof(smtp_send_task.in_reply_to));
+            secure_clear(smtp_send_task.attachment, sizeof(smtp_send_task.attachment));
+            smtp_send_task.error[0] = '\0';
+            (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+            timeout(-1);
+            return status;
+        }
+        (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+    }
+}
+
 static void compose_message(sqlite3 *db, Account *account, const char *username,
                             const char *secret, int oauth2, const char *initial_recipient,
                             const char *initial_subject, const char *initial_body,
@@ -1487,7 +1612,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
                 draw_notice(LINES - 2, _("Schedule cancelled; draft kept."));
             }
         } else if (choice_result == 0 && strcmp(send_choice, "1") == 0) {
-            if (network_smtp_send_full(account, username, secret, oauth2,
+            if (smtp_send_background(account, username, secret, oauth2,
                     recipient, subject, body, reply_id, attachment_path, error, sizeof(error)) == 0) {
                 (void)storage_contact_save(db, account->email, recipient);
                 (void)storage_draft_delete(db, account->email);

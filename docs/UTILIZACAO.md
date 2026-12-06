@@ -47,7 +47,7 @@ O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-s
 
 Na TUI, escolha uma conta e pressione `O` para abrir usando apenas o cache, sem autenticação nem sincronização de rede. A tela identifica o modo offline e permite ler e filtrar mensagens e escolher pastas que já tenham cópia local; ações que exigem o servidor, como atualizar, buscar remotamente, alterar mensagens e enviar, ficam indisponíveis. Corpos não presentes no cache não são baixados.
 
-## Recursos do MailCLI 1.10.2
+## Recursos do MailCLI 1.10.3
 
 As buscas do inbox aceitam `--from`, `--subject`, `--after AAAA-MM-DD` e `--before AAAA-MM-DD`. Salve esses critérios com `mailcli filter save EMAIL NOME ...` e aplique-os com `mailcli inbox EMAIL --filter NOME`. Use `--format csv` ou `--format json` para exportar os resultados da listagem. `mailcli read` mostra o corpo da mensagem como texto; `mailcli attachments` salva anexos e `mailcli export EMAIL UID` salva a mensagem completa no formato EML, sem sobrescrever arquivos existentes.
 

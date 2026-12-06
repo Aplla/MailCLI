@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.3
+
+- Run manual SMTP sends from the TUI composition flow in a worker and show progress while waiting for the result.
+- Keep contact and draft updates on the UI thread after delivery succeeds or fails.
+
 ## 1.10.2
 
 - Download message attachments in a background worker while leaving the message view interactive.
