@@ -86,7 +86,12 @@ test: $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TARGET)
 	./$(TARGET) draft --help >/dev/null
 
 integration-test: $(TEST_PROTOCOL_TARGET)
-	./$(TEST_PROTOCOL_TARGET)
+	@./$(TEST_PROTOCOL_TARGET); result=$$?; \
+	if [ $$result -eq 77 ]; then \
+		echo "Protocol integration tests skipped: loopback sockets are unavailable"; \
+	elif [ $$result -ne 0 ]; then \
+		exit $$result; \
+	fi
 
 asan-ubsan-test: CFLAGS := -O1 -g3 -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -fsanitize=address,undefined -fno-omit-frame-pointer
 asan-ubsan-test: LDFLAGS += -fsanitize=address,undefined

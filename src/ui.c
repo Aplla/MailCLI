@@ -351,6 +351,22 @@ typedef struct {
 
 static SmtpSendTask smtp_send_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int status;
+    MailSession session;
+    char mailbox[256];
+    char directory[512];
+    unsigned long uid;
+    char filename[128];
+    char error[256];
+} EmlExportTask;
+
+static EmlExportTask eml_export_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -367,6 +383,7 @@ static void stop_inbox_search(void);
 static void stop_message_fetch(void);
 static void stop_inbox_action(void);
 static void stop_attachment_download(void);
+static void stop_eml_export(void);
 
 static size_t utf8_prefix(const char *text, int max_columns)
 {
@@ -1059,6 +1076,107 @@ static void stop_attachment_download(void)
     attachment_download_task.count = 0;
     attachment_download_task.error[0] = '\0';
     (void)pthread_mutex_unlock(&attachment_download_task.mutex);
+}
+
+static void *eml_export_worker(void *context)
+{
+    EmlExportTask *task = context;
+    task->status = network_imap_export_message_eml(&task->session.account,
+        task->session.imap_username, task->session.secret, task->session.oauth2,
+        task->mailbox, task->uid, task->directory, task->filename,
+        sizeof(task->filename), task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int start_eml_export(MailSession *session, unsigned long uid,
+                            const char *mailbox, const char *directory)
+{
+    (void)pthread_mutex_lock(&eml_export_task.mutex);
+    if (eml_export_task.active) {
+        (void)pthread_mutex_unlock(&eml_export_task.mutex);
+        return -1;
+    }
+    eml_export_task.session = *session;
+    eml_export_task.session.account.email = eml_export_task.session.email;
+    eml_export_task.session.account.display_name = eml_export_task.session.email;
+    eml_export_task.session.account.imap_host = eml_export_task.session.imap_host;
+    eml_export_task.session.account.smtp_host = eml_export_task.session.smtp_host;
+    eml_export_task.session.account.tls_ca_file = eml_export_task.session.ca_file;
+    eml_export_task.session.account.oauth_client_id = eml_export_task.session.oauth_client_id;
+    (void)snprintf(eml_export_task.mailbox, sizeof(eml_export_task.mailbox), "%s", mailbox);
+    (void)snprintf(eml_export_task.directory, sizeof(eml_export_task.directory), "%s", directory);
+    eml_export_task.uid = uid;
+    eml_export_task.filename[0] = '\0';
+    eml_export_task.error[0] = '\0';
+    eml_export_task.status = -1;
+    eml_export_task.done = 0;
+    eml_export_task.active = 1;
+    if (pthread_create(&eml_export_task.thread, NULL,
+            eml_export_worker, &eml_export_task) != 0) {
+        eml_export_task.active = 0;
+        secure_clear(eml_export_task.session.secret, sizeof(eml_export_task.session.secret));
+        (void)pthread_mutex_unlock(&eml_export_task.mutex);
+        return -1;
+    }
+    (void)pthread_mutex_unlock(&eml_export_task.mutex);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Exportando mensagem para EML em segundo plano…"));
+    inbox_notice_until = time(NULL) + 30;
+    return 0;
+}
+
+static void poll_eml_export(void)
+{
+    (void)pthread_mutex_lock(&eml_export_task.mutex);
+    if (!eml_export_task.active || !eml_export_task.done) {
+        (void)pthread_mutex_unlock(&eml_export_task.mutex);
+        return;
+    }
+    if (pthread_join(eml_export_task.thread, NULL) != 0) {
+        (void)pthread_mutex_unlock(&eml_export_task.mutex);
+        return;
+    }
+    int status = eml_export_task.status;
+    char filename[sizeof(eml_export_task.filename)];
+    char error[sizeof(eml_export_task.error)];
+    char directory[sizeof(eml_export_task.directory)];
+    (void)snprintf(filename, sizeof(filename), "%s", eml_export_task.filename);
+    (void)snprintf(error, sizeof(error), "%s", eml_export_task.error);
+    (void)snprintf(directory, sizeof(directory), "%s", eml_export_task.directory);
+    eml_export_task.active = 0;
+    eml_export_task.done = 0;
+    secure_clear(eml_export_task.session.secret, sizeof(eml_export_task.session.secret));
+    eml_export_task.filename[0] = '\0';
+    eml_export_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&eml_export_task.mutex);
+    if (status == 0)
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("EML salvo: %.64s/%.48s"),
+            directory, filename);
+    else
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
+            error[0] ? error : _("Não foi possível exportar a mensagem EML."));
+    inbox_notice_until = time(NULL) + 8;
+    secure_clear(filename, sizeof(filename));
+    secure_clear(error, sizeof(error));
+    secure_clear(directory, sizeof(directory));
+}
+
+static void stop_eml_export(void)
+{
+    (void)pthread_mutex_lock(&eml_export_task.mutex);
+    int active = eml_export_task.active;
+    pthread_t thread = eml_export_task.thread;
+    (void)pthread_mutex_unlock(&eml_export_task.mutex);
+    if (active && pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&eml_export_task.mutex);
+    eml_export_task.active = 0;
+    eml_export_task.done = 0;
+    secure_clear(eml_export_task.session.secret, sizeof(eml_export_task.session.secret));
+    eml_export_task.filename[0] = '\0';
+    eml_export_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&eml_export_task.mutex);
 }
 
 static void show_message(sqlite3 *db, MailSession *session, const MailMessage *message)
@@ -3434,13 +3552,10 @@ static void export_menu(sqlite3 *db, MailSession *session)
         if (home) (void)snprintf(path, sizeof(path), "%s/Downloads", home);
         if (prompt_value_at(LINES - 3, 2, _("Existing folder for EML export"), NULL,
                 path[0] ? path : NULL, path, sizeof(path)) != 0 || path[0] == '\0') return;
-        char filename[128] = {0}, error[256] = {0};
-        if (session_refresh_token(db, session) == 0 && network_imap_export_message_eml(
-                &session->account, session->imap_username, session->secret, session->oauth2,
-                inbox_mailbox, message->uid, path, filename, sizeof(filename), error, sizeof(error)) == 0) {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), _("EML saved: %s/%s"), path, filename);
-        } else (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
-            error[0] ? error : _("Could not export the selected message."));
+        if (session_refresh_token(db, session) == 0 &&
+            start_eml_export(session, message->uid, inbox_mailbox, path) == 0) return;
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Could not start the EML export. Check the session or wait for the current export to finish."));
         inbox_notice_until = time(NULL) + 8;
         return;
     }
@@ -3685,6 +3800,7 @@ int ui_run(void)
         poll_inbox_sync(db, session.active ? &session : NULL);
         poll_inbox_search(session.active ? &session : NULL);
         poll_inbox_action(db, session.active ? &session : NULL);
+        poll_eml_export();
         getmaxyx(stdscr, rows, cols);
         if (session.active) draw_screen(rows, cols, account_count);
         else draw_login_screen(rows, cols);
@@ -3835,6 +3951,7 @@ int ui_run(void)
     stop_inbox_sync();
     stop_inbox_search();
     stop_inbox_action();
+    stop_eml_export();
     endwin();
     clear_session(&session);
     secure_clear(inbox_messages, sizeof(inbox_messages));

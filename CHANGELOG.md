@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.4
+
+- Treat protocol integration tests that return 77 because loopback sockets are unavailable as skipped, while preserving failures for other nonzero results.
+- Export EML messages from the TUI in a background worker and report completion or failure without blocking navigation.
+
 ## 1.10.3
 
 - Run manual SMTP sends from the TUI composition flow in a worker and show progress while waiting for the result.

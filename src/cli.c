@@ -52,7 +52,7 @@ static int cli_fprintf(FILE *stream, const char *format, ...)
 #define printf(...) cli_printf(__VA_ARGS__)
 #define fprintf(...) cli_fprintf(__VA_ARGS__)
 
-#define MAILCLI_VERSION "1.10.3"
+#define MAILCLI_VERSION "1.10.4"
 #define MAILCLI_BOX_INNER_WIDTH 77
 
 static int choose_oauth_login(void);
