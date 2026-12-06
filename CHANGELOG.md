@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10
+
+- Run single-message IMAP actions in a worker and apply successful changes to the UI cache on the main thread.
+- Prevent conflicting refresh, search, and message-action operations from running at the same time.
+
 ## 1.9
 
 - Fetch full message bodies in a worker while keeping rendering, cache updates, and SQLite writes on the TUI thread.

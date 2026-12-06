@@ -296,6 +296,23 @@ typedef struct {
 
 static MessageFetchTask message_fetch_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    int active;
+    int done;
+    int discard_result;
+    MailSession session;
+    char owner_email[256];
+    char mailbox[256];
+    unsigned long uid;
+    MailMessageAction action;
+    int status;
+    char error[256];
+} InboxActionTask;
+
+static InboxActionTask inbox_action_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
 static int inbox_sync_is_active(void)
 {
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
@@ -306,8 +323,11 @@ static int inbox_sync_is_active(void)
 
 static int session_refresh_token(sqlite3 *db, MailSession *session);
 static const char *smtp_error_summary(const char *error);
+static int inbox_search_is_active(void);
+static int inbox_action_is_active(void);
 static void stop_inbox_search(void);
 static void stop_message_fetch(void);
+static void stop_inbox_action(void);
 
 static size_t utf8_prefix(const char *text, int max_columns)
 {
@@ -1793,6 +1813,12 @@ static void *inbox_sync_worker(void *context)
 static void update_inbox(sqlite3 *db, MailSession *session)
 {
     if (session->offline) return;
+    if (inbox_action_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Aguarde a alteração de mensagem terminar antes de atualizar a caixa."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
     (void)pthread_mutex_lock(&inbox_sync_task.mutex);
     if (inbox_sync_task.active) {
         (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
@@ -1978,30 +2004,82 @@ static void stop_inbox_sync(void)
     (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
 }
 
-static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessageAction action)
+static void *inbox_action_worker(void *context)
 {
-    char error[256] = {0};
-    if (session->offline) {
-        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
-        refresh(); (void)getch();
+    InboxActionTask *task = context;
+    task->status = network_imap_message_action_mailbox(&task->session.account,
+        task->session.imap_username, task->session.secret, task->session.oauth2,
+        task->mailbox, task->uid, task->action, task->error, sizeof(task->error));
+    (void)pthread_mutex_lock(&task->mutex);
+    task->done = 1;
+    (void)pthread_mutex_unlock(&task->mutex);
+    return NULL;
+}
+
+static int inbox_action_is_active(void)
+{
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    int active = inbox_action_task.active;
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+    return active;
+}
+
+static void stop_inbox_action(void)
+{
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    int active = inbox_action_task.active;
+    pthread_t thread = inbox_action_task.thread;
+    if (active) inbox_action_task.discard_result = 1;
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+    if (!active || pthread_join(thread, NULL) != 0) return;
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    inbox_action_task.active = 0;
+    inbox_action_task.done = 0;
+    secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+    inbox_action_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+}
+
+static void poll_inbox_action(sqlite3 *db, MailSession *session)
+{
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    if (!inbox_action_task.active || !inbox_action_task.done) {
+        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
         return;
     }
-    if (inbox_sync_is_active()) {
-        draw_notice(LINES - 2, _("Aguarde a sincronização terminar antes de alterar mensagens."));
-        refresh(); (void)getch();
+    if (pthread_join(inbox_action_task.thread, NULL) != 0) {
+        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
         return;
     }
-    if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
-    if (session_refresh_token(db, session) != 0) { refresh(); (void)getch(); return; }
-    size_t message_index = inbox_visible_messages[inbox_selected];
+    int discard = inbox_action_task.discard_result;
+    int status = inbox_action_task.status;
+    unsigned long uid = inbox_action_task.uid;
+    MailMessageAction action = inbox_action_task.action;
+    char owner_email[sizeof(inbox_action_task.owner_email)];
+    char mailbox[sizeof(inbox_action_task.mailbox)];
+    (void)snprintf(owner_email, sizeof(owner_email), "%s", inbox_action_task.owner_email);
+    (void)snprintf(mailbox, sizeof(mailbox), "%s", inbox_action_task.mailbox);
+    inbox_action_task.active = 0;
+    inbox_action_task.done = 0;
+    secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+    inbox_action_task.error[0] = '\0';
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+
+    int same_session = session != NULL && session->active &&
+        strcasecmp(session->email, owner_email) == 0 &&
+        strcasecmp(inbox_mailbox, mailbox) == 0;
+    if (discard || !same_session) return;
+    if (status != 0) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Não foi possível alterar a mensagem no servidor."));
+        inbox_notice_until = time(NULL) + 8;
+        return;
+    }
+    size_t message_index = inbox_message_count;
+    for (size_t i = 0; i < inbox_message_count; ++i)
+        if (inbox_messages[i].uid == uid) { message_index = i; break; }
+    if (message_index == inbox_message_count) return;
     MailMessage *message = &inbox_messages[message_index];
-    unsigned long uid = message->uid;
-    if (network_imap_message_action_mailbox(&session->account, session->imap_username,
-            session->secret, session->oauth2, inbox_mailbox, uid, action, error, sizeof(error)) != 0) {
-        draw_notice(10, _("Não foi possível alterar a mensagem no servidor."));
-        refresh(); (void)getch();
-        return;
-    }
     if (action == MAIL_ACTION_MARK_READ) message->is_read = 1;
     else if (action == MAIL_ACTION_MARK_UNREAD) message->is_read = 0;
     else if (action == MAIL_ACTION_STAR) message->is_starred = 1;
@@ -2018,9 +2096,60 @@ static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessa
     if (!inbox_remote_search && inbox_uidvalidity != 0 &&
         storage_messages_save_recent_mailbox(db, session->email, inbox_mailbox,
             inbox_uidvalidity, inbox_messages, inbox_message_count) != 0) {
-        draw_notice(10, _("A mensagem mudou no servidor, mas a cópia local não foi atualizada."));
-        refresh(); (void)getch();
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("A mensagem mudou no servidor, mas a cópia local não foi atualizada."));
+    } else {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Mensagem atualizada."));
     }
+    inbox_notice_until = time(NULL) + 5;
+}
+
+static void act_on_selected_message(sqlite3 *db, MailSession *session, MailMessageAction action)
+{
+    if (session->offline) {
+        draw_notice(LINES - 2, _("Esta operação exige conexão; o modo offline continua sem rede."));
+        refresh(); (void)getch();
+        return;
+    }
+    if (inbox_sync_is_active() || inbox_search_is_active() || inbox_action_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Aguarde a operação atual terminar antes de alterar mensagens."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
+    if (inbox_visible_count == 0 || inbox_selected >= inbox_visible_count) return;
+    if (session_refresh_token(db, session) != 0) { refresh(); (void)getch(); return; }
+    unsigned long uid = inbox_messages[inbox_visible_messages[inbox_selected]].uid;
+    (void)pthread_mutex_lock(&inbox_action_task.mutex);
+    inbox_action_task.session = *session;
+    inbox_action_task.session.account.email = inbox_action_task.session.email;
+    inbox_action_task.session.account.display_name = inbox_action_task.session.email;
+    inbox_action_task.session.account.imap_host = inbox_action_task.session.imap_host;
+    inbox_action_task.session.account.smtp_host = inbox_action_task.session.smtp_host;
+    inbox_action_task.session.account.tls_ca_file = inbox_action_task.session.ca_file;
+    inbox_action_task.session.account.oauth_client_id = inbox_action_task.session.oauth_client_id;
+    (void)snprintf(inbox_action_task.owner_email, sizeof(inbox_action_task.owner_email), "%s", session->email);
+    (void)snprintf(inbox_action_task.mailbox, sizeof(inbox_action_task.mailbox), "%s", inbox_mailbox);
+    inbox_action_task.uid = uid;
+    inbox_action_task.action = action;
+    inbox_action_task.status = -1;
+    inbox_action_task.error[0] = '\0';
+    inbox_action_task.done = 0;
+    inbox_action_task.discard_result = 0;
+    inbox_action_task.active = 1;
+    int thread_result = pthread_create(&inbox_action_task.thread, NULL,
+        inbox_action_worker, &inbox_action_task);
+    if (thread_result != 0) {
+        inbox_action_task.active = 0;
+        secure_clear(inbox_action_task.session.secret, sizeof(inbox_action_task.session.secret));
+        (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Não foi possível iniciar a alteração da mensagem."));
+        inbox_notice_until = time(NULL) + 6;
+        return;
+    }
+    (void)pthread_mutex_unlock(&inbox_action_task.mutex);
+    (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Atualizando mensagem no servidor…"));
+    inbox_notice_until = time(NULL) + 30;
 }
 
 static void snooze_selected_message(sqlite3 *db, MailSession *session)
@@ -2248,6 +2377,12 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
     size_t count = 0, selected = 0, scroll = 0;
     char error[256] = {0};
     int list_result;
+    if (inbox_action_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Aguarde a alteração de mensagem terminar antes de trocar de pasta."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
     if (session->offline) {
         list_result = storage_mailboxes_load_cached(db, session->email, mailboxes, 64, &count);
     } else if (session_refresh_token(db, session) == 0) {
@@ -2334,6 +2469,12 @@ static void choose_mailbox(sqlite3 *db, MailSession *session)
 static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbox)
 {
     if (strcasecmp(inbox_mailbox, mailbox) == 0) return;
+    if (inbox_action_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Aguarde a alteração de mensagem terminar antes de trocar de pasta."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
     stop_inbox_sync();
     inbox_all_categories = strcasecmp(mailbox, "INBOX") != 0;
     inbox_category = MAIL_CATEGORY_PRIMARY;
@@ -2466,7 +2607,7 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
         inbox_notice_until = time(NULL) + 4;
         return;
     }
-    if (inbox_search_is_active()) {
+    if (inbox_search_is_active() || inbox_action_is_active()) {
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("A busca remota já está em andamento."));
         inbox_notice_until = time(NULL) + 4;
         return;
@@ -2690,8 +2831,8 @@ static void batch_visible_messages(sqlite3 *db, MailSession *session)
         refresh(); (void)getch();
         return;
     }
-    if (inbox_sync_is_active()) {
-        draw_notice(LINES - 2, _("Aguarde a sincronização terminar antes de alterar mensagens."));
+    if (inbox_sync_is_active() || inbox_search_is_active() || inbox_action_is_active()) {
+        draw_notice(LINES - 2, _("Aguarde a operação atual terminar antes de alterar mensagens."));
         refresh(); (void)getch();
         return;
     }
@@ -3083,6 +3224,12 @@ static void activate_sidebar_item(sqlite3 *db, MailSession *session, int nav)
     };
     const char *target = NULL;
     if (nav < 0 || nav >= NAV_COUNT) return;
+    if (inbox_action_is_active()) {
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+            _("Aguarde a alteração de mensagem terminar antes de navegar."));
+        inbox_notice_until = time(NULL) + 4;
+        return;
+    }
     sidebar_selected = nav;
     inbox_remote_search = 0;
     inbox_unread_only = 0;
@@ -3249,6 +3396,7 @@ int ui_run(void)
         timeout(1000);
         poll_inbox_sync(db, session.active ? &session : NULL);
         poll_inbox_search(session.active ? &session : NULL);
+        poll_inbox_action(db, session.active ? &session : NULL);
         getmaxyx(stdscr, rows, cols);
         if (session.active) draw_screen(rows, cols, account_count);
         else draw_login_screen(rows, cols);
@@ -3258,7 +3406,8 @@ int ui_run(void)
             continue;
         }
         if (session.active && !session.offline && !inbox_remote_search &&
-            !inbox_search_is_active() && time(NULL) >= next_background_sync) {
+            !inbox_search_is_active() && !inbox_action_is_active() &&
+            time(NULL) >= next_background_sync) {
             next_background_sync = time(NULL) + 120;
             update_inbox(db, &session);
             continue;
@@ -3284,6 +3433,7 @@ int ui_run(void)
         } else if (tui_key_pressed(key, 2)) {
             stop_inbox_sync();
             stop_inbox_search();
+            stop_inbox_action();
             clear_session(&session);
             secure_clear(inbox_messages, sizeof(inbox_messages));
             inbox_loaded = 0;
@@ -3396,6 +3546,7 @@ int ui_run(void)
     }
     stop_inbox_sync();
     stop_inbox_search();
+    stop_inbox_action();
     endwin();
     clear_session(&session);
     secure_clear(inbox_messages, sizeof(inbox_messages));
