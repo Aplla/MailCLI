@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0
+
+- Add a common `--json` result envelope for CLI commands, bounded in-memory output capture, normalized exit codes and noninteractive authentication behavior.
+- Expose per-message cache availability in CLI/TUI and CSV/JSON exports; document retention, plaintext local data and the evaluated threat/key model for future optional encryption.
+- Add per-account `sent-folder` preferences and optional IMAP APPEND of the exact MIME message after SMTP acceptance, with TLS/CA validation and cancellation.
+- Distinguish accepted SMTP delivery from unconfirmed Sent copies (CLI exit 3); remove accepted scheduled sends and surface schedule/watch failures without automatically resending.
+- Add source/binary tarballs with SHA-256, deterministic packaging, staged installation of manuals/docs, and a release-artifact workflow; correct installation instructions in all READMEs.
+- Centralize the program/package version in `include/version.h`; retain SQLite schema 12 and existing backup compatibility.
+- Test JSON encoding/large concurrent streams, cache status, CLI/TUI send bookkeeping, local TLS APPEND failures and clean source-package builds.
+- Compatibility: CSV adds `body_availability`; JSON list records add cache metadata. See [release notes](docs/RELEASE_2.0.0.md) for retained P2 limitations and scripting changes.
+
 ## 1.10.8
 
 - Extract shared application use cases for SMTP sending, mailbox listing, and message actions; use them from CLI and TUI.

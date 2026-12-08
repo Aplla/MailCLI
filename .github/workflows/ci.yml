@@ -29,6 +29,9 @@ jobs:
         run: sudo apt-get install -y clang
       - name: Build and test
         run: make CC=${{ matrix.compiler }} test
+      - name: Validate source package and staged installation
+        if: matrix.compiler == 'gcc'
+        run: python3 tests/integration/test_distribution.py
 
   protocol-integration:
     name: Local TLS protocol integration tests

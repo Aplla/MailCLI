@@ -617,6 +617,11 @@ int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
         goto done;
     }
     if (error && ecap) error[0] = '\0';
+    if (getenv("MAILCLI_NONINTERACTIVE") != NULL) {
+        set_error(error, ecap, "Interactive OAuth login required; run mailcli login without --json first.");
+        rc = -1;
+        goto done;
+    }
     if (account->provider==MAIL_PROVIDER_GMAIL) rc=browser_code(account,client_secret,access,cap,new_refresh,sizeof(new_refresh),error,ecap);
     else if (account->provider==MAIL_PROVIDER_OUTLOOK) rc=device_code(account,client_secret,access,cap,new_refresh,sizeof(new_refresh),error,ecap);
     else if (account->provider==MAIL_PROVIDER_YANDEX) rc=yandex_code(account,client_secret,access,cap,new_refresh,sizeof(new_refresh),error,ecap);

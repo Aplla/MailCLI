@@ -38,6 +38,9 @@ typedef struct {
     int smtp_send_mode;
     int reject_recipient;
     int reject_data;
+    int reject_append;
+    int lose_append_reply;
+    char append_command[2048];
     char received_message[16384];
     const char *certificate_path;
     const char *key_path;
@@ -80,7 +83,7 @@ static int ssl_read_line(SSL *ssl, char *line, size_t capacity)
     return (int)used;
 }
 
-static void imap_serve(SSL *ssl, const TestServer *server)
+static void imap_serve(SSL *ssl, TestServer *server)
 {
     static const char attachment_message[] =
         "MIME-Version: 1.0\r\n"
@@ -147,6 +150,31 @@ static void imap_serve(SSL *ssl, const TestServer *server)
             char response[96];
             (void)snprintf(response, sizeof(response), "%s %s\r\n", tag,
                 server->reject_auth ? "NO authentication rejected" : "OK authenticated");
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (strstr(line, " APPEND ") != NULL) {
+            (void)snprintf(server->append_command, sizeof(server->append_command), "%s", line);
+            char response[128];
+            if (server->reject_append) {
+                (void)snprintf(response, sizeof(response), "%s NO append denied\r\n", tag);
+                if (ssl_write_all(ssl, response) != 0) return;
+                continue;
+            }
+            char *literal = strrchr(line, '{');
+            size_t amount = 0;
+            assert(literal && sscanf(literal, "{%zu}", &amount) == 1);
+            assert(amount > 0 && amount < sizeof(server->received_message));
+            if (ssl_write_all(ssl, "+ ready for literal\r\n") != 0) return;
+            size_t used = 0;
+            while (used < amount) {
+                int got = SSL_read(ssl, server->received_message + used, (int)(amount - used));
+                if (got <= 0) return;
+                used += (size_t)got;
+            }
+            server->received_message[used] = '\0';
+            if (server->lose_append_reply) return;
+            /* libcurl terminates the APPEND command after the counted literal. */
+            if (ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+            (void)snprintf(response, sizeof(response), "%s OK [APPENDUID 4242 42] stored\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "STATUS ") != NULL) {
             char response[128];
@@ -681,6 +709,37 @@ static void run_smtp_send_case(const char *certificate_path, const char *key_pat
     }
 }
 
+static void run_sent_copy_case(const char *certificate, const char *key,
+                                const char *attachment, int reject, int lose_reply,
+                                int trust_imap)
+{
+    TestServer smtp = {.smtp_send_mode = 1}, imap = {
+        .reject_append = reject, .lose_append_reply = lose_reply};
+    pthread_t smtp_thread, imap_thread;
+    if (start_server(&smtp, TEST_SMTP, 0, 0, 0, 0, 0, 0, 0,
+            certificate, key, &smtp_thread) != 0) return;
+    assert(start_server(&imap, TEST_IMAP, 0, 0, 0, 0, 0, 0, 0,
+        certificate, key, &imap_thread) == 0);
+    Account account = {"sender@example.invalid", "test", "127.0.0.1", imap.port,
+        "127.0.0.1", smtp.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, certificate, ""};
+    /* A different hostname is not in the synthetic certificate's IP SAN. */
+    if (!trust_imap) account.imap_host = "localhost";
+    char error[256];
+    int result = network_smtp_send_with_copy(&account, "test-user", "test-password", 0,
+        "recipient@example.invalid", "Sent copy test", "Body\nSecond line", NULL,
+        attachment, error, sizeof(error), NULL, "test-user", "Sent Items");
+    assert(pthread_join(smtp_thread, NULL) == 0);
+    assert(pthread_join(imap_thread, NULL) == 0);
+    assert(smtp.received_message[0]);
+    if (reject || lose_reply || !trust_imap) {
+        assert(result == 1);
+        assert(strstr(error, "SMTP accepted") && strstr(error, "Do not resend"));
+    } else assert(result == 0);
+    if (trust_imap) assert(strstr(imap.append_command, "APPEND \"Sent Items\"") != NULL);
+    if (!reject && trust_imap) assert(strcmp(smtp.received_message, imap.received_message) == 0);
+}
+
 int main(void)
 {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -724,6 +783,11 @@ int main(void)
     run_smtp_send_case(certificate_path, key_path, NULL, 1, 0);
     run_smtp_send_case(certificate_path, key_path, NULL, 0, 1);
     run_smtp_send_case(certificate_path, key_path, smtp_attachment_path, 0, 0);
+    run_sent_copy_case(certificate_path, key_path, NULL, 0, 0, 1);
+    run_sent_copy_case(certificate_path, key_path, smtp_attachment_path, 0, 0, 1);
+    run_sent_copy_case(certificate_path, key_path, NULL, 1, 0, 1);
+    run_sent_copy_case(certificate_path, key_path, NULL, 0, 1, 1);
+    run_sent_copy_case(certificate_path, key_path, NULL, 0, 0, 0);
     if (loopback_unavailable) {
         assert(unlink(smtp_attachment_path) == 0);
         assert(rmdir(attachment_directory) == 0);

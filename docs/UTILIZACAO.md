@@ -47,7 +47,7 @@ O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-s
 
 Na TUI, escolha uma conta e pressione `O` para abrir usando apenas o cache, sem autenticação nem sincronização de rede. A tela identifica o modo offline e permite ler e filtrar mensagens e escolher pastas que já tenham cópia local; ações que exigem o servidor, como atualizar, buscar remotamente, alterar mensagens e enviar, ficam indisponíveis. Corpos não presentes no cache não são baixados.
 
-## Recursos do MailCLI 1.10.8
+## Recursos do MailCLI 2.0.0
 
 As buscas do inbox aceitam `--from`, `--subject`, `--after AAAA-MM-DD` e `--before AAAA-MM-DD`. Salve esses critérios com `mailcli filter save EMAIL NOME ...` e aplique-os com `mailcli inbox EMAIL --filter NOME`. Use `--format csv` ou `--format json` para exportar os resultados da listagem. `mailcli read` mostra o corpo da mensagem como texto; `mailcli attachments` salva anexos e `mailcli export EMAIL UID` salva a mensagem completa no formato EML, sem sobrescrever arquivos existentes.
 
@@ -98,3 +98,23 @@ O banco e o cache local ficam em `$XDG_DATA_HOME/mailcli/mailcli.sqlite3` ou `~/
 `make test` roda testes locais de armazenamento, migração, provedores e validação de parâmetros; não acessa contas reais.
 
 Durante a sincronização, cada resposta IMAP tem limite de 2 MiB. Os `UID FETCH` são processados em lotes de até quatro respostas, com buffers ativos limitados a 16 MiB e liberados entre lotes. Uma resposta acima do limite aborta a sincronização; o cache anterior é preservado.
+
+## P3: scripts, cópia em Enviados e disponibilidade local
+
+Use `mailcli --json COMANDO ...` para obter o envelope comum de resultado, com
+códigos 0 (sucesso), 1 (falha), 2 (argumentos inválidos) e 3 (SMTP aceitou, mas
+cópia IMAP não confirmada). [Contrato e limitações JSON](CLI_JSON.md).
+
+`mailcli sent-folder EMAIL set PASTA` habilita a cópia IMAP APPEND por conta;
+`show` consulta e `clear` restaura a cópia gerenciada pelo provedor.
+Confira [Enviados](ENVIADOS.md) antes de ativar para evitar duplicatas.
+
+Cada mensagem da lista TUI tem `[H]` (corpo vazio/indisponível), `[P]` (prévia) ou
+`[!]` (limite de corpo atingido). A CLI e as exportações informam o mesmo estado.
+Nenhum desses estados promete que o MIME completo está disponível offline.
+Veja [retenção e segurança do cache](CACHE_SECURITY.md), incluindo a avaliação
+que adia a criptografia opcional do SQLite.
+
+`make dist` e `make package` preparam tarballs e checksums em `build/dist`.
+O [guia de distribuição](DISTRIBUICAO.md) explica instalação com `DESTDIR`,
+compatibilidade das bibliotecas dinâmicas e o workflow de artifacts.

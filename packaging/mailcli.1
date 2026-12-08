@@ -1,0 +1,39 @@
+.TH MAILCLI 1 "2026-12" "MailCLI" "User Commands"
+.SH NAME
+mailcli \- IMAP/SMTP email client with CLI and TUI
+.SH SYNOPSIS
+.B mailcli
+.RI [ --json ] " command " [ arguments ]
+.br
+.B mailcli --tui
+.SH DESCRIPTION
+MailCLI reads and sends email using TLS, stores a bounded SQLite cache,
+and uses Secret Service for persistent credentials.
+Run mailcli COMMAND --help for command arguments.
+.SH SCRIPTING
+The global --json prefix emits one schema_version=1 object containing
+ok, exit_code, error_code, output, diagnostics, data and output_truncated.
+It does not prompt; configure credentials interactively first.
+Use --yes to confirm a noninteractive send. JSON watch requires --once.
+.SH SENT COPIES
+mailcli sent-folder EMAIL set MAILBOX enables IMAP APPEND after SMTP
+acceptance. The folder must already exist. Use show to inspect or clear
+to restore provider-managed copies. Enable this only if the provider
+does not already save sent messages.
+.SH EXIT STATUS
+0: success. 1: operation failed. 2: invalid arguments.
+3: SMTP accepted the message but the Sent copy was not confirmed;
+do not resend. Interrupted JSON commands use 128 plus the signal number.
+.SH CACHE
+Cache indicators are H (empty or unavailable body), P (preview), and !
+(preview reached its size limit). Previews are not guaranteed complete.
+Each mailbox retains at most 300 messages with up to 4095 body bytes each.
+The database, drafts and other local records are not encrypted at rest.
+.SH FILES
+.I $XDG_DATA_HOME/mailcli/mailcli.sqlite3
+or ~/.local/share/mailcli/mailcli.sqlite3.
+.br
+.I $XDG_CONFIG_HOME/mailcli/
+or ~/.config/mailcli/.
+.SH SEE ALSO
+The installed CLI_JSON.md, CACHE_SECURITY.md and DISTRIBUICAO.md guides.

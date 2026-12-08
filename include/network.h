@@ -96,6 +96,13 @@ int network_imap_export_message_eml(const Account *account, const char *username
 int network_smtp_send(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, char *error, size_t error_size);
+/* Returns 1 when SMTP succeeded but the optional Sent copy failed; never resend. */
+int network_smtp_send_with_copy(const Account *account, const char *username,
+                           const char *secret, int oauth2, const char *recipient,
+                           const char *subject, const char *body, const char *in_reply_to,
+                           const char *attachment_path, char *error, size_t error_size,
+                           atomic_bool *cancel_requested, const char *imap_username,
+                           const char *sent_mailbox);
 int network_smtp_send_full(const Account *account, const char *username, const char *secret,
                            int oauth2, const char *recipient, const char *subject,
                            const char *body, const char *in_reply_to,

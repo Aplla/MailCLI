@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <locale.h>
+#include <json-c/json.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <poll.h>
@@ -137,6 +138,25 @@ int __wrap_network_imap_fetch_mailbox_cached(const Account *account, const char 
     *message_count = 1;
     *uidvalidity = 123;
     return 0;
+}
+
+static int test_send_result;
+static int test_send_calls;
+int __wrap_network_smtp_send_with_copy(const Account *account, const char *username,
+        const char *secret, int oauth2, const char *recipient, const char *subject,
+        const char *body, const char *reply, const char *attachment,
+        char *error, size_t error_size, atomic_bool *cancel_requested,
+        const char *imap_username, const char *sent_mailbox)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)recipient;
+    (void)subject; (void)body; (void)reply; (void)attachment; (void)cancel_requested;
+    assert(imap_username && imap_username[0]);
+    assert(sent_mailbox && strcmp(sent_mailbox, "Sent") == 0);
+    test_send_calls++;
+    (void)snprintf(error, error_size, "%s", test_send_result == 1
+        ? "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend."
+        : "SMTP rejected the message.");
+    return test_send_result;
 }
 
 static void reset_call_counts(void)
@@ -438,6 +458,90 @@ static void test_backup_v1_and_v2(const char *root)
     assert(unlink(variant_path) == 0);
 }
 
+static void test_sent_copy_failure_no_retry(void)
+{
+    sqlite3 *db = NULL;
+    assert(storage_open(&db, storage_default_path()) == 0);
+    assert(storage_feature_save(db, TEST_EMAIL, "preferences", "sent-mailbox", "Sent", "", "", "") == 0);
+    assert(storage_feature_save(db, TEST_EMAIL, "schedule", "1-test", "dest@example.invalid", "Test", "body", "") == 0);
+    sqlite3_close(db);
+    char output[4096];
+    char *args[] = {"mailcli", "schedule", TEST_EMAIL, "run", NULL};
+    test_send_calls = 0; test_send_result = 1;
+    assert(run_cli_captured(4, args, output, sizeof(output)) == 3);
+    assert(test_send_calls == 1 && strstr(output, "Do not resend"));
+    assert(run_cli_captured(4, args, output, sizeof(output)) == 0);
+    assert(test_send_calls == 1); /* The accepted message is no longer scheduled. */
+    assert(storage_open(&db, storage_default_path()) == 0);
+    assert(storage_feature_save(db, TEST_EMAIL, "schedule", "1-test", "dest@example.invalid", "Test", "body", "") == 0);
+    sqlite3_close(db);
+    test_send_result = -1;
+    assert(run_cli_captured(4, args, output, sizeof(output)) == 1);
+    assert(storage_open(&db, storage_default_path()) == 0);
+    char names[2][256]; size_t count = 0;
+    assert(storage_feature_list(db, TEST_EMAIL, "schedule", names, 2, &count) == 0 && count == 1);
+    assert(storage_feature_delete(db, TEST_EMAIL, "schedule", "1-test") == 0);
+    assert(storage_feature_delete(db, TEST_EMAIL, "preferences", "sent-mailbox") == 0);
+    sqlite3_close(db);
+}
+
+static void test_json_contract(void)
+{
+    char output[32768];
+    const char *commands[] = {"accounts", "account-add", "account-remove", "oauth-client",
+        "login", "folders", "contacts", "inbox", "search", "read", "act", "attachments",
+        "export", "send", "reply", "forward", "draft", "filter", "snooze", "batch",
+        "signature", "template", "schedule", "watch", "threads", "keys", "config", "sent-folder"};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        char *help[] = {"mailcli", "--json", (char *)commands[i], "--help", NULL};
+        assert(run_cli_captured(4, help, output, sizeof(output)) == 0);
+        struct json_object *help_json = json_tokener_parse(output);
+        assert(help_json != NULL); json_object_put(help_json);
+    }
+    char *args[] = {"mailcli", "--json", "inbox", TEST_EMAIL, "--offline", NULL};
+    assert(run_cli_captured(5, args, output, sizeof(output)) == 0);
+    struct json_object *root = json_tokener_parse(output), *field, *data;
+    assert(root != NULL);
+    assert(json_object_object_get_ex(root, "schema_version", &field) && json_object_get_int(field) == 1);
+    assert(json_object_object_get_ex(root, "exit_code", &field) && json_object_get_int(field) == 0);
+    assert(json_object_object_get_ex(root, "data", &data) && json_object_is_type(data, json_type_array));
+    assert(json_object_array_length(data) == 1);
+    assert(json_object_object_get_ex(json_object_array_get_idx(data, 0), "body_availability", &field));
+    assert(strcmp(json_object_get_string(field), "preview") == 0);
+    json_object_put(root);
+    char *bad[] = {"mailcli", "--json", "unknown", NULL};
+    assert(run_cli_captured(3, bad, output, sizeof(output)) == 2);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "error_code", &field));
+    assert(strcmp(json_object_get_string(field), "invalid_arguments") == 0);
+    json_object_put(root);
+    char *missing[] = {"mailcli", "--json", "inbox", "missing@example.invalid", "--offline", NULL};
+    assert(run_cli_captured(5, missing, output, sizeof(output)) == 1);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "exit_code", &field) && json_object_get_int(field) == 1);
+    json_object_put(root);
+    char *set[] = {"mailcli", "--json", "sent-folder", TEST_EMAIL, "set", "Sent Items", NULL};
+    assert(run_cli_captured(6, set, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root); json_object_put(root);
+    char *show[] = {"mailcli", "--json", "sent-folder", TEST_EMAIL, "show", NULL};
+    assert(run_cli_captured(5, show, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "output", &field));
+    assert(strcmp(json_object_get_string(field), "Sent Items\n") == 0);
+    json_object_put(root);
+    char *clear[] = {"mailcli", "sent-folder", TEST_EMAIL, "clear", NULL};
+    assert(run_cli_captured(4, clear, output, sizeof(output)) == 0);
+    char *inject[] = {"mailcli", "sent-folder", TEST_EMAIL, "set", "Sent\r\nLOGOUT", NULL};
+    assert(run_cli_captured(5, inject, output, sizeof(output)) == 2);
+    char *watch[] = {"mailcli", "--json", "watch", TEST_EMAIL, NULL};
+    assert(run_cli_captured(4, watch, output, sizeof(output)) == 2);
+    root = json_tokener_parse(output); assert(root); json_object_put(root);
+    char *json_export[] = {"mailcli", "inbox", TEST_EMAIL, "--offline", "--format", "json", NULL};
+    assert(run_cli_captured(6, json_export, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root && json_object_is_type(root, json_type_array));
+    json_object_put(root);
+}
+
 int main(void)
 {
     char root_template[] = "/tmp/mailcli-offline-test-XXXXXX";
@@ -450,6 +554,8 @@ int main(void)
     (void)setlocale(LC_ALL, "C.UTF-8");
     i18n_init();
     create_cached_test_account();
+    test_json_contract();
+    test_sent_copy_failure_no_retry();
 
     char *offline_args[] = {"mailcli", "inbox", TEST_EMAIL, "--offline", NULL};
     reset_call_counts();

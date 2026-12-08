@@ -2317,6 +2317,34 @@ static size_t read_upload(char *destination, size_t size, size_t count, void *co
     return available;
 }
 
+/* Upload the exact MIME bytes already accepted by SMTP. No automatic retries:
+ * a lost APPEND response may still mean the server stored the copy. */
+static int append_sent_copy(const Account *account, const char *username,
+                            const char *secret, int oauth2, const char *mailbox,
+                            const char *message, size_t length,
+                            atomic_bool *cancel_requested)
+{
+    CURL *curl = curl_easy_init();
+    if (curl == NULL) return -1;
+    char url[2048], error[256];
+    MailBuffer response = {0};
+    UploadBuffer upload = {message, length, 0};
+    int result = -1;
+    if (configure_mail_transfer(curl, account, username, secret, oauth2, mailbox,
+            url, sizeof(url), error, sizeof(error)) != 0 ||
+        configure_curl_cancellation(curl, cancel_requested) != 0) goto done;
+    if (curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_upload) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_READDATA, &upload) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)length) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L) != CURLE_OK) goto done;
+    if (curl_easy_perform(curl) == CURLE_OK) result = 0;
+done:
+    curl_easy_cleanup(curl);
+    free_mail_buffer(&response);
+    return result;
+}
+
 static int valid_mailbox_address(const char *address)
 {
     return provider_valid_email(address);
@@ -2401,12 +2429,13 @@ static int append_base64(char *message, size_t capacity, size_t *message_length,
     return 0;
 }
 
-int network_smtp_send_full_cancelable(const Account *account, const char *username, const char *secret,
+int network_smtp_send_with_copy(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, const char *in_reply_to,
                       const char *attachment_path,
                       char *error, size_t error_size,
-                      atomic_bool *cancel_requested)
+                      atomic_bool *cancel_requested, const char *imap_username,
+                      const char *sent_mailbox)
 {
     CURL *curl = NULL;
     struct curl_slist *recipients = NULL;
@@ -2424,9 +2453,20 @@ int network_smtp_send_full_cancelable(const Account *account, const char *userna
         subject == NULL || body == NULL || !valid_host(account->smtp_host) ||
         !valid_mailbox_address(recipient) || !valid_mailbox_address(account->email) ||
         !valid_message_id(in_reply_to) ||
+        (account->smtp_security != MAIL_SECURITY_IMPLICIT_TLS &&
+         account->smtp_security != MAIL_SECURITY_STARTTLS) ||
         account->smtp_port < 1 || account->smtp_port > 65535 ||
         strpbrk(subject, "\r\n") != NULL || strlen(subject) > 512 || strlen(body) > 8192) {
         if (error && error_size) (void)snprintf(error, error_size, "Destinatário, assunto ou configuração SMTP inválidos.");
+        return -1;
+    }
+    if (sent_mailbox != NULL && sent_mailbox[0] &&
+        (strlen(sent_mailbox) > 255 || strpbrk(sent_mailbox, "\r\n") != NULL ||
+         imap_username == NULL || imap_username[0] == '\0' ||
+         !valid_host(account->imap_host) || account->imap_port < 1 || account->imap_port > 65535 ||
+         (account->imap_security != MAIL_SECURITY_IMPLICIT_TLS &&
+          account->imap_security != MAIL_SECURITY_STARTTLS))) {
+        if (error && error_size) (void)snprintf(error, error_size, "Invalid Sent mailbox configuration.");
         return -1;
     }
     has_attachment = load_attachment(attachment_path, &attachment_data, &attachment_length,
@@ -2568,6 +2608,13 @@ int network_smtp_send_full_cancelable(const Account *account, const char *userna
 smtp_cleanup:
 #undef SMTP_SETOPT
     curl_easy_cleanup(curl);
+    if (result == 0 && sent_mailbox != NULL && sent_mailbox[0] &&
+        append_sent_copy(account, imap_username, secret, oauth2, sent_mailbox,
+            message, message_length, cancel_requested) != 0) {
+        result = 1;
+        if (error && error_size) (void)snprintf(error, error_size,
+            "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.");
+    }
 cleanup:
     if (result != 0 && error && error_size && !error[0])
         (void)snprintf(error, error_size, "Não foi possível enviar o e-mail.");
@@ -2585,6 +2632,17 @@ cleanup:
         free(attachment_data);
     }
     return result;
+}
+
+int network_smtp_send_full_cancelable(const Account *account, const char *username,
+                      const char *secret, int oauth2, const char *recipient,
+                      const char *subject, const char *body, const char *in_reply_to,
+                      const char *attachment_path, char *error, size_t error_size,
+                      atomic_bool *cancel_requested)
+{
+    return network_smtp_send_with_copy(account, username, secret, oauth2, recipient,
+        subject, body, in_reply_to, attachment_path, error, error_size,
+        cancel_requested, NULL, NULL);
 }
 
 int network_smtp_send_full(const Account *account, const char *username, const char *secret,

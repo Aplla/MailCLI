@@ -5,6 +5,12 @@
 
 void test_application_use_case_validation(void)
 {
+    MailMessage message = {0};
+    assert(strcmp(mail_application_body_availability(&message), "empty_or_unavailable") == 0);
+    strcpy(message.body, "preview");
+    assert(strcmp(mail_application_body_availability(&message), "preview") == 0);
+    memset(message.body, 'x', sizeof(message.body) - 1);
+    assert(strcmp(mail_application_body_availability(&message), "limit_reached") == 0);
     char error[128] = {0};
     MailSendRequest invalid_send = {0};
     assert(mail_application_send(&invalid_send, error, sizeof(error)) != 0);

@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recepción-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envío-SMTP-0B7285)
-![Versión](https://img.shields.io/badge/versión-1.10.8-2F9E44)
+![Versión](https://img.shields.io/badge/versión-2.0.0-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ El programa se conecta a servidores IMAP y SMTP, mantiene una caché local para 
 | Interfaz | Uso con teclado y ratón, varias cuentas, actualización en segundo plano y atajos configurables. |
 | Idiomas | Inglés (`en_US`), portugués (`pt_BR`) y español (`es_ES`) en CLI y TUI. |
 
-MailCLI 1.10.8 añade casos de uso compartidos para enviar por SMTP, listar carpetas y ejecutar acciones sobre mensajes. En la TUI, la lista de carpetas y los envíos se ejecutan en workers cancelables sin bloquear el ciclo de eventos; el hilo principal aplica los resultados y actualiza los datos locales. Consulta la [arquitectura](docs/ARQUITETURA.md), el [soporte MIME](docs/MIME.md) y el [formato de copia de seguridad](docs/BACKUP.md). Proton Mail mediante Bridge y OAuth para Yahoo/AOL y Zoho no están integrados.
+MailCLI 2.0.0 añade un formato JSON común en la CLI, disponibilidad visible de la caché, IMAP APPEND opcional por cuenta para Enviados y paquetes locales de fuentes/binarios. Un fallo de copia después de la aceptación SMTP tiene un resultado separado para evitar reenvíos. Consulta [notas y limitaciones](docs/RELEASE_2.0.0.md), [JSON para scripts](docs/CLI_JSON.md) y [configuración de Enviados](docs/ENVIADOS.md).
 
 ## Estructura del proyecto
 
@@ -62,14 +62,15 @@ En Debian y Ubuntu, instala las dependencias y compila:
 ```sh
 sudo apt update
 sudo apt install -y build-essential pkg-config libncurses-dev libsqlite3-dev \
-  libcurl4-openssl-dev libjson-c-dev libssl-dev libsecret-1-dev
+  libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
 
 git clone https://github.com/Aplla/MailCLI.git
 cd MailCLI
 make
+make install
 ```
 
-El objetivo predeterminado compila el programa e instala `mailcli` en `~/.local/bin`. Añade ese directorio a `PATH` si hace falta. Para elegir otro prefijo, usa `make PREFIX=/ruta`; por ejemplo, `make PREFIX=/usr/local` (puede requerir permisos de administrador).
+`make` solo compila. Ejecuta `make install` para instalar el ejecutable, manual y documentación en `~/.local`; añade `~/.local/bin` al `PATH`. Usa `make install PREFIX=/usr/local` para otro destino (puede requerir privilegios). Consulta [distribución y paquetes locales](docs/DISTRIBUICAO.md).
 
 ```sh
 mailcli --help

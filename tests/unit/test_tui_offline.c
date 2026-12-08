@@ -85,6 +85,36 @@ int __wrap_oauth_authorize(sqlite3 *db, const Account *account, char *access_tok
     _exit(46);
 }
 
+int __wrap_network_smtp_send_with_copy(const Account *account, const char *username,
+        const char *secret, int oauth2, const char *recipient, const char *subject,
+        const char *body, const char *reply, const char *attachment,
+        char *error, size_t error_size, atomic_bool *cancel_requested,
+        const char *imap_username, const char *sent_mailbox)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)recipient;
+    (void)subject; (void)body; (void)reply; (void)attachment; (void)cancel_requested;
+    assert(imap_username && imap_username[0]);
+    assert(sent_mailbox && strcmp(sent_mailbox, "Sent") == 0);
+    (void)snprintf(error, error_size, "Sent copy unconfirmed");
+    return 1;
+}
+
+static void test_sent_copy_result(sqlite3 *db, Account *account)
+{
+    assert(storage_feature_save(db, account->email, "preferences", "sent-mailbox", "Sent", "", "", "") == 0);
+    assert(storage_feature_save(db, account->email, "schedule", "1-test", "dest@example.invalid", "Test", "body", "") == 0);
+    char error[256];
+    assert(smtp_send_background(db, account, account->email, "test-secret", 0,
+        "dest@example.invalid", "Test", "body", NULL, NULL, "1-test", error, sizeof(error)) == 1);
+    finish_smtp_send(db, 1); /* joins even when shutdown overlaps the result */
+    assert(!smtp_send_task.active);
+    char names[2][256]; size_t count = 0;
+    assert(storage_feature_list(db, account->email, "schedule", names, 2, &count) == 0);
+    assert(count == 0);
+    assert(strstr(inbox_notice, "Do not resend"));
+    assert(storage_feature_delete(db, account->email, "preferences", "sent-mailbox") == 0);
+}
+
 int main(void)
 {
     char path[] = "/tmp/mailcli-tui-offline-XXXXXX";
@@ -104,6 +134,7 @@ int main(void)
     assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 991,
         &message, 1) == 0);
     test_sync_shutdown_join(db, &account);
+    test_sent_copy_result(db, &account);
     sqlite3_close(db);
 
     struct winsize size = {.ws_row = 24, .ws_col = 100};

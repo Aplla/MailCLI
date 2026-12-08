@@ -18,6 +18,18 @@ typedef struct {
 } Translation;
 
 static const Translation translations[] = {
+    {"[H] sem corpo [P] prévia [!] limite", "[H] no body [P] preview [!] limit", "[H] sin texto [P] vista [!] límite"},
+    {"Cached preview; completeness is not guaranteed.", "Cached preview; completeness is not guaranteed.", "Vista previa en caché; no se garantiza que esté completa."},
+    {"SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP aceptó el mensaje, pero no se confirmó la copia en Enviados. No lo reenvíe."},
+    {"Sent copy preference saved.", "Sent copy preference saved.", "Preferencia de copia en Enviados guardada."},
+    {"Account not found.", "Account not found.", "Cuenta no encontrada."},
+    {"Could not load Sent copy preference; nothing was sent.", "Could not load Sent copy preference; nothing was sent.", "No se pudo leer la preferencia de Enviados; no se envió nada."},
+
+    {"Prévia em cache; a completude não é garantida.", "Cached preview; completeness is not guaranteed.", "Vista previa en caché; no se garantiza que esté completa."},
+    {"SMTP aceitou a mensagem, mas a cópia em Enviados não foi confirmada. Não reenvie.", "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP aceptó el mensaje, pero no se confirmó la copia en Enviados. No lo reenvíe."},
+    {"Preferência de cópia em Enviados salva.", "Sent copy preference saved.", "Preferencia de copia en Enviados guardada."},
+    {"Conta não encontrada.", "Account not found.", "Cuenta no encontrada."},
+    {"Não foi possível ler a preferência de Enviados; nada foi enviado.", "Could not load Sent copy preference; nothing was sent.", "No se pudo leer la preferencia de Enviados; no se envió nada."},
     {"MAILCLI — CORREIO NO TERMINAL", "MAILCLI — TERMINAL MAIL", "MAILCLI — CORREO EN LA TERMINAL"},
     {"IDIOMA", "LANGUAGE", "IDIOMA"},
     {"Idioma atual: %s", "Current language: %s", "Idioma actual: %s"},
@@ -736,6 +748,12 @@ static const Translation translations[] = {
 
 typedef struct { const char *source; const char *portuguese; } PortugueseTranslation;
 static const PortugueseTranslation portuguese_translations[] = {
+    {"Cached preview; completeness is not guaranteed.", "Prévia em cache; a completude não é garantida."},
+    {"SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP aceitou a mensagem, mas a cópia em Enviados não foi confirmada. Não reenvie."},
+    {"Sent copy preference saved.", "Preferência de cópia em Enviados salva."},
+    {"Account not found.", "Conta não encontrada."},
+    {"Could not load Sent copy preference; nothing was sent.", "Não foi possível ler a preferência de Enviados; nada foi enviado."},
+
     {"Advanced sender filter (type - to clear)", "Filtro avançado de remetente (digite - para limpar)"},
     {"Advanced subject filter (type - to clear)", "Filtro avançado de assunto (digite - para limpar)"},
     {"Date from YYYY-MM-DD (type - to clear)", "Data inicial AAAA-MM-DD (digite - para limpar)"},

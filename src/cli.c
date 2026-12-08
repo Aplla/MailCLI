@@ -22,6 +22,7 @@
 
 #include "network.h"
 #include "cli.h"
+#include "cli_output.h"
 #include "application.h"
 #include "oauth.h"
 #include "storage.h"
@@ -53,7 +54,7 @@ static int cli_fprintf(FILE *stream, const char *format, ...)
 #define printf(...) cli_printf(__VA_ARGS__)
 #define fprintf(...) cli_fprintf(__VA_ARGS__)
 
-#define MAILCLI_VERSION "1.10.8"
+#include "version.h"
 #define MAILCLI_BOX_INNER_WIDTH 77
 
 static int choose_oauth_login(void);
@@ -74,6 +75,7 @@ static int open_feature_db(sqlite3 **db);
 
 static void print_help(const char *program)
 {
+    puts("mailcli --json COMMAND ...  |  sent-folder EMAIL show|clear|set MAILBOX");
     if (unicode_ui_enabled()) {
         const char *language = i18n_language();
         puts(strcmp(language, "pt_BR") == 0 ? "╭─────────────────────── MAILCLI — CORREIO NO TERMINAL ───────────────────────╮" :
@@ -1086,6 +1088,8 @@ static void print_message_row(const MailMessage *message)
         box_wrapped_text(line, "    ");
         (void)snprintf(line, sizeof(line), _("Assunto: %s"), subject);
         box_wrapped_text(line, "    ");
+        (void)snprintf(line, sizeof(line), "Cache: %s", mail_application_body_availability(message));
+        box_line(line);
         box_line("");
         return;
     }
@@ -1103,6 +1107,7 @@ static void print_message_row(const MailMessage *message)
     print_safe_clipped(from, from_width);
     fputs("\n   ", stdout);
     print_safe_clipped(subject, subject_width);
+    printf("\n   Cache: %s", mail_application_body_availability(message));
     putchar('\n');
 }
 
@@ -1194,14 +1199,15 @@ static int message_is_snoozed(sqlite3 *db, const char *email, const char *mailbo
 static void print_message_export_header(const char *format)
 {
     if (strcmp(format, "csv") == 0)
-        puts("uid,read,starred,date,from,subject,body");
+        puts("uid,read,starred,date,from,subject,body,body_availability");
     else puts("[");
 }
 
 static void print_json_string(const char *value)
 {
+    char *valid = g_utf8_make_valid(value ? value : "", -1);
     putchar('"');
-    for (const unsigned char *p = (const unsigned char *)(value ? value : ""); *p; ++p) {
+    for (const unsigned char *p = (const unsigned char *)valid; *p; ++p) {
         if (*p == '"' || *p == '\\') { putchar('\\'); putchar(*p); }
         else if (*p == '\n') fputs("\\n", stdout);
         else if (*p == '\r') fputs("\\r", stdout);
@@ -1210,6 +1216,7 @@ static void print_json_string(const char *value)
         else putchar(*p);
     }
     putchar('"');
+    g_free(valid);
 }
 
 static void print_csv_field(const char *value)
@@ -1232,12 +1239,16 @@ static void print_message_export(const MailMessage *message, const char *format,
         print_json_string(message->date); fputs(",\"from\":", stdout);
         print_json_string(message->from); fputs(",\"subject\":", stdout);
         print_json_string(message->subject); fputs(",\"body\":", stdout);
-        print_json_string(message->body); fputs("}", stdout);
+        print_json_string(message->body); fputs(",\"body_availability\":", stdout);
+        print_json_string(mail_application_body_availability(message));
+        printf(",\"cached_body_bytes\":%zu,\"cache_body_limit\":%d}",
+            strlen(message->body), MAILCLI_MESSAGE_BODY_LIMIT - 1);
     } else {
         printf("%lu,%s,%s,", message->uid, message->is_read ? "true" : "false",
             message->is_starred ? "true" : "false");
         print_csv_field(message->date); putchar(','); print_csv_field(message->from); putchar(',');
-        print_csv_field(message->subject); putchar(','); print_csv_field(message->body); putchar('\n');
+        print_csv_field(message->subject); putchar(','); print_csv_field(message->body); putchar(',');
+        print_csv_field(mail_application_body_availability(message)); putchar('\n');
     }
 }
 
@@ -1378,7 +1389,9 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
     if (offline && !remote_search) {
         fetch_result = storage_messages_load_recent_mailbox(session.db, session.email,
             mailbox, messages, MAILCLI_INBOX_LIMIT, &count, &uidvalidity);
-        if (fetch_result == 0 && uidvalidity != 0) print_notice("RESULTADOS", _("Cópia local:"));
+        if (fetch_result == 0 && uidvalidity != 0) {
+            if (output_format == NULL) print_notice("RESULTADOS", _("Cópia local:"));
+        }
         else if (fetch_result == 0) {
             fputs("Não há cópia local para esta pasta.\n", stderr);
             fetch_result = 1;
@@ -1796,15 +1809,23 @@ static int cli_send_command(int argc, char **argv, const char *preset_to,
     if (cli_session_open(argv[2], &session, 0) != 0) {
         cli_session_close(&session); wipe_buffer(body, sizeof(body)); wipe_buffer(final_body, sizeof(final_body)); return 1;
     }
-    MailSendRequest request = {.account = &session.account, .username = session.smtp_user,
+    char sent_mailbox[256];
+    if (mail_application_sent_mailbox(session.db, session.email, sent_mailbox) != 0) {
+        print_error_message("Could not load Sent copy preference; nothing was sent.");
+        cli_session_close(&session);
+        wipe_buffer(body, sizeof(body)); wipe_buffer(final_body, sizeof(final_body));
+        return 1;
+    }
+    MailSendRequest request = {.sent_mailbox = sent_mailbox, .account = &session.account, .username = session.smtp_user,
         .secret = session.secret, .oauth2 = session.oauth2, .recipient = recipient,
         .subject = subject, .body = body_text, .in_reply_to = reply_id,
         .attachment = attachment};
     result = mail_application_send(&request, error, sizeof(error));
-    if (result == 0) {
+    if (result >= 0) {
         (void)storage_contact_save(session.db, session.email, recipient);
         (void)storage_draft_delete(session.db, session.email);
         print_notice("SUCESSO", "Mensagem enviada.");
+        if (result == 1) print_error_message(error);
     } else {
         int saved = storage_draft_save(session.db, session.email, recipient, subject,
             body_text, reply_id != NULL ? reply_id : "", attachment != NULL ? attachment : "");
@@ -1817,6 +1838,40 @@ static int cli_send_command(int argc, char **argv, const char *preset_to,
     cli_session_close(&session);
     wipe_buffer(body, sizeof(body));
     wipe_buffer(final_body, sizeof(final_body));
+    return result == 0 ? 0 : result == 1 ? 3 : 1;
+}
+
+static int cli_sent_folder_command(int argc, char **argv)
+{
+    if (argc < 4 ||
+        !((argc == 4 && (strcmp(argv[3], "show") == 0 || strcmp(argv[3], "clear") == 0)) ||
+          (argc == 5 && strcmp(argv[3], "set") == 0))) {
+        fputs("Usage: mailcli sent-folder EMAIL show|clear|set MAILBOX\n", stderr);
+        return 2;
+    }
+    if (argc == 5 && (!argv[4][0] || strlen(argv[4]) > 255 || strpbrk(argv[4], "\r\n")))
+        return 2;
+    CliSession session;
+    if (cli_session_open_local(argv[2], &session) != 0) {
+        cli_session_close(&session);
+        return 1;
+    }
+    sqlite3 *db = session.db;
+    char mailbox[256];
+    int result = -1;
+    if (strcmp(argv[3], "show") == 0) {
+        result = mail_application_sent_mailbox(db, argv[2], mailbox);
+        if (result == 0) {
+            print_terminal_safe(mailbox[0] ? mailbox : "provider-managed",
+                strlen(mailbox[0] ? mailbox : "provider-managed"));
+            putchar('\n');
+        }
+    } else {
+        result = storage_feature_save(db, argv[2], "preferences", "sent-mailbox",
+            argc == 5 ? argv[4] : "", "", "", "");
+        if (result == 0) puts("Sent copy preference saved.");
+    }
+    cli_session_close(&session);
     return result == 0 ? 0 : 1;
 }
 
@@ -1867,6 +1922,7 @@ static int cli_schedule_command(int argc, char **argv)
     } else if (strcmp(argv[3], "run") == 0 && argc == 4) {
         char names[128][256] = {{0}};
         size_t count = 0, sent = 0, due = 0;
+        int copy_warning = 0;
         result = storage_feature_list(db, argv[2], "schedule", names, 128, &count);
         for (size_t i = 0; result == 0 && i < count; ++i) {
             char *end = NULL;
@@ -1890,7 +1946,9 @@ static int cli_schedule_command(int argc, char **argv)
             send_argv[10] = (char *)"--yes";
             send_argc = 11;
         }
-            if (cli_send_command(send_argc, send_argv, NULL, NULL, NULL, NULL) == 0) {
+            int send_status = cli_send_command(send_argc, send_argv, NULL, NULL, NULL, NULL);
+            if (send_status == 0 || send_status == 3) {
+                if (send_status == 3) copy_warning = 1;
                 (void)storage_feature_delete(db, argv[2], "schedule", names[i]);
                 sent++;
             }
@@ -1900,10 +1958,10 @@ static int cli_schedule_command(int argc, char **argv)
             (void)snprintf(summary, sizeof(summary), _("%zu de %zu envios vencidos concluídos."), sent, due);
             print_notice(_("RESULTADO"), summary);
         }
-        result = 0;
+        result = result != 0 || sent != due ? 1 : copy_warning ? 3 : 0;
     }
     sqlite3_close(db);
-    return result == 0 ? 0 : result == 1 ? 1 : 2;
+    return result < 0 ? 1 : result;
 }
 
 static int cli_watch_command(int argc, char **argv)
@@ -1950,8 +2008,9 @@ static int cli_watch_command(int argc, char **argv)
         }
         free(cached); free(messages);
         char *schedule_argv[] = {(char *)"mailcli", (char *)"schedule", argv[2], (char *)"run", NULL};
-        (void)cli_schedule_command(4, schedule_argv);
-        if (fetched != 0) result = 1;
+        int scheduled = cli_schedule_command(4, schedule_argv);
+        if (fetched != 0 || scheduled == 1) result = 1;
+        else if (scheduled != 0) result = scheduled;
         if (once || result != 0) break;
         (void)sleep(interval);
     } while (1);
@@ -2734,7 +2793,7 @@ static int cli_signature_command(int argc, char **argv)
         if (result == 0) print_notice(_("SUCESSO"), _("Assinatura removida."));
     }
     sqlite3_close(db);
-    return result == 0 ? 0 : result == 1 ? 1 : 2;
+    return result == 0 ? 0 : result == 2 ? 2 : 1;
 }
 
 static int cli_template_command(int argc, char **argv)
@@ -2788,7 +2847,7 @@ static int cli_template_command(int argc, char **argv)
     }
 template_done:
     sqlite3_close(db);
-    return result == 0 ? 0 : result == 1 ? 1 : 2;
+    return result == 0 ? 0 : result == 2 ? 2 : 1;
 }
 
 static int cli_snooze_command(int argc, char **argv)
@@ -2987,6 +3046,8 @@ static void print_command_help(const char *command)
         print_notice("USO", _("Uso: mailcli attachments EMAIL UID [--folder PASTA] [--output PASTA_EXISTENTE]"));
     else if (strcmp(command, "export") == 0)
         print_notice("USO", _("Usage: mailcli export EMAIL UID [--folder MAILBOX] [--output EXISTING_DIRECTORY]"));
+    else if (strcmp(command, "sent-folder") == 0)
+        puts("Usage: mailcli sent-folder EMAIL show|clear|set MAILBOX");
     else if (strcmp(command, "folders") == 0)
         print_notice("USO", _("Uso: mailcli folders EMAIL"));
     else if (strcmp(command, "contacts") == 0)
@@ -3021,7 +3082,7 @@ static void print_command_help(const char *command)
     else print_help("mailcli");
 }
 
-int cli_run(int argc, char **argv)
+static int cli_dispatch(int argc, char **argv)
 {
     (void)setlocale(LC_CTYPE, "");
     if (argc >= 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--language") == 0)) {
@@ -3061,6 +3122,7 @@ int cli_run(int argc, char **argv)
                       strcmp(argv[1], "account-remove") == 0 || strcmp(argv[1], "oauth-client") == 0)) {
         return account_command(argc, argv);
     }
+    if (argc >= 2 && strcmp(argv[1], "sent-folder") == 0) return cli_sent_folder_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "folders") == 0) return cli_folders_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "contacts") == 0) return cli_contacts_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "inbox") == 0) return argc >= 3 ? cli_inbox_command(argc, argv, 0) : 2;
@@ -3085,4 +3147,12 @@ int cli_run(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "config") == 0) return cli_config_command(argc, argv);
     fprintf(stderr, "Opção inválida. Use '%s --help'.\n", argv[0]);
     return 2;
+}
+
+int cli_run(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--json") == 0)
+        return cli_json_run(argc, argv, cli_dispatch);
+    int result = cli_dispatch(argc, argv);
+    return result >= 0 && result <= 3 ? result : 1;
 }

@@ -25,9 +25,22 @@ Ao trocar de conta ou encerrar a TUI, a thread sinaliza cancelamento à transfer
 ## Fluxos principais
 
 - **Sincronização:** ler capacidades, conectar com TLS validado, autenticar, enumerar mailboxes, selecionar, comparar UIDVALIDITY/UIDNEXT, atualizar metadados e buscar corpo sob demanda. CONDSTORE/QRESYNC são otimizações opcionais.
-- **Envio:** `mail_application_send` valida a solicitação e delega composição/transporte MIME a libcurl SMTP Submission com TLS e autenticação. No modo TUI, a tarefa retorna ao laço principal enquanto o envio continua; o resultado atualiza contato/rascunho na thread principal. Não há operação IMAP `APPEND` para salvar uma cópia em Enviados; a pasta depende do comportamento do servidor.
+- **Envio:** `mail_application_send` valida a solicitação e delega composição/transporte MIME a libcurl SMTP Submission com TLS e autenticação. No modo TUI, a tarefa retorna ao laço principal enquanto o envio continua; o resultado atualiza contato/rascunho na thread principal. Por padrão, a cópia em Enviados depende do provedor. A preferência por conta `sent-folder` habilita IMAP `APPEND` dos mesmos bytes MIME após aceitação SMTP. Falha da cópia é um resultado distinto e não provoca reenvio; veja [Enviados](ENVIADOS.md).
 - **Busca:** filtros locais percorrem campos das mensagens já carregadas, incluindo somente o corpo presente no cache; não há índice FTS5.
 
 ## Fases
 
 Concluídos: fundação, TUI, contas/provedores, OAuth, cópia local recente, atualização incremental, categorias, pastas e flags, respostas/encaminhamentos, rascunhos, busca e envio/recebimento de anexos. Caixa unificada não faz parte do escopo. Para comandos CLI e atalhos atuais, consulte [utilização](UTILIZACAO.md).
+
+## Contratos de apresentação e distribuição
+
+`cli_output.c` implementa o envelope JSON, com captura limitada em memória e
+códigos de saída normalizados. O comando é executado em um processo filho;
+stdout/stderr são consumidos simultaneamente para evitar bloqueio de pipe.
+`application.c` também centraliza a leitura da preferência de Enviados e a
+classificação conservadora da disponibilidade do corpo no cache.
+`include/version.h` é a fonte de versão para o executável e para os tarballs.
+
+A P2 continua com pendências: autenticação inicial e renovação OAuth síncronas
+na TUI, fila unificada de tarefas e divisão adicional dos módulos grandes.
+A versão 2.0.0 não declara essas refatorações concluídas.

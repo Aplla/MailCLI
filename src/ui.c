@@ -349,6 +349,7 @@ typedef struct {
     char in_reply_to[256];
     char attachment[512];
     char schedule_id[256];
+    char sent_mailbox[256];
     char error[256];
 } SmtpSendTask;
 
@@ -796,10 +797,15 @@ static void draw_screen(int rows, int cols, int account_count)
                         subject, inbox_thread_counts[offset]);
                     subject = subject_line;
                 }
-                draw_clipped(row, subject_x,
-                    subject, subject_width);
+                char cached_subject[416];
+                const char *cache_mark = message->body[0] == '\0' ? "H" :
+                    strlen(message->body) >= sizeof(message->body) - 1 ? "!" : "P";
+                (void)snprintf(cached_subject, sizeof(cached_subject), "[%s] %s", cache_mark, subject);
+                draw_clipped(row, subject_x, cached_subject, subject_width);
             }
         }
+        attrset(COLOR_PAIR(UI_PAIR_MUTED));
+        draw_clipped(rows - 3, content_x, _("[H] sem corpo [P] prévia [!] limite"), content_width);
         attrset(COLOR_PAIR(UI_PAIR_DIVIDER));
         mvhline(rows - 2, 0, ACS_HLINE, cols);
         attrset(COLOR_PAIR(UI_PAIR_HEADER) | A_BOLD);
@@ -898,6 +904,11 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
     } else if (offline && body[0] == '\0') {
         attrset(COLOR_PAIR(UI_PAIR_WARNING));
         mvaddstr(first_body_row - 1, 2, _("O corpo desta mensagem não está disponível na cópia local."));
+        attrset(COLOR_PAIR(UI_PAIR_BASE));
+    }
+    if (!body_loading && !attachment_loading && !body_fetch_failed && body == message->body && body[0]) {
+        attrset(COLOR_PAIR(UI_PAIR_WARNING));
+        mvaddstr(first_body_row - 1, 2, _("Cached preview; completeness is not guaranteed."));
         attrset(COLOR_PAIR(UI_PAIR_BASE));
     }
     size_t body_total = draw_message_body(body, first_body_row, body_scroll);
@@ -1457,7 +1468,7 @@ static void *smtp_send_worker(void *context)
         .subject = task->subject, .body = task->body,
         .in_reply_to = task->in_reply_to,
         .attachment = task->attachment[0] != '\0' ? task->attachment : NULL,
-        .cancel_requested = &task->cancel_requested};
+        .cancel_requested = &task->cancel_requested, .sent_mailbox = task->sent_mailbox};
     task->status = mail_application_send(&request, task->error, sizeof(task->error));
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
@@ -1465,7 +1476,7 @@ static void *smtp_send_worker(void *context)
     return NULL;
 }
 
-static int smtp_send_background(Account *account, const char *username,
+static int smtp_send_background(sqlite3 *db, Account *account, const char *username,
                                 const char *secret, int oauth2,
                                 const char *recipient, const char *subject,
                                 const char *body, const char *in_reply_to,
@@ -1478,6 +1489,12 @@ static int smtp_send_background(Account *account, const char *username,
         (void)pthread_mutex_unlock(&smtp_send_task.mutex);
         if (error != NULL && error_size > 0)
             (void)snprintf(error, error_size, "%s", "An SMTP send is already in progress.");
+        return -1;
+    }
+    if (mail_application_sent_mailbox(db, account->email, smtp_send_task.sent_mailbox) != 0) {
+        (void)pthread_mutex_unlock(&smtp_send_task.mutex);
+        if (error && error_size) (void)snprintf(error, error_size,
+            "Could not load Sent copy preference; nothing was sent.");
         return -1;
     }
     memset(&smtp_send_task.session, 0, sizeof(smtp_send_task.session));
@@ -1569,7 +1586,7 @@ static void finish_smtp_send(sqlite3 *db, int wait_for_completion)
     secure_clear(smtp_send_task.error, sizeof(smtp_send_task.error));
     (void)pthread_mutex_unlock(&smtp_send_task.mutex);
 
-    if (status == 0) {
+    if (status >= 0) {
         (void)storage_contact_save(db, email, recipient);
         if (scheduled) (void)storage_feature_delete(db, email, "schedule", schedule_id);
         else (void)storage_draft_delete(db, email);
@@ -1582,6 +1599,8 @@ static void finish_smtp_send(sqlite3 *db, int wait_for_completion)
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
             smtp_error_summary(error));
     }
+    if (status == 1) (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s",
+        _("SMTP accepted the message, but the Sent copy was not confirmed. Do not resend."));
     inbox_notice_until = time(NULL) + 8;
     secure_clear(email, sizeof(email));
     secure_clear(recipient, sizeof(recipient));
@@ -1800,7 +1819,7 @@ static void compose_message(sqlite3 *db, Account *account, const char *username,
                 draw_notice(LINES - 2, _("Schedule cancelled; draft kept."));
             }
         } else if (choice_result == 0 && strcmp(send_choice, "1") == 0) {
-            int send_result = smtp_send_background(account, username, secret, oauth2,
+            int send_result = smtp_send_background(db, account, username, secret, oauth2,
                 recipient, subject, body, reply_id, attachment_path, NULL,
                 error, sizeof(error));
             if (send_result > 0) {
@@ -3613,7 +3632,7 @@ static void run_due_scheduled_sends(sqlite3 *db, MailSession *session)
         if (storage_feature_load(db, session->email, "schedule", names[i], recipient, sizeof(recipient),
                 subject, sizeof(subject), body, sizeof(body), attachment, sizeof(attachment)) != 0) continue;
         if (session_refresh_token(db, session) == 0 && smtp_send_background(
-                &session->account, session->smtp_username, session->secret,
+                db, &session->account, session->smtp_username, session->secret,
                 session->oauth2, recipient, subject, body, NULL,
                 attachment[0] ? attachment : NULL, names[i], error, sizeof(error)) > 0) {
             secure_clear(body, sizeof(body));
@@ -3695,19 +3714,20 @@ static int write_export_file(const char *path, const char *format)
     if (file == NULL) { (void)close(descriptor); (void)unlink(path); return -1; }
     int ok = 1;
     if (strcmp(format, "csv") == 0) {
-        if (fputs("uid,read,starred,date,from,subject,body\n", file) < 0) ok = 0;
+        if (fputs("uid,read,starred,date,from,subject,body,body_availability\n", file) < 0) ok = 0;
         for (size_t i = 0; ok && i < inbox_visible_count; ++i) {
             const MailMessage *m = &inbox_messages[inbox_visible_messages[i]];
             if (fprintf(file, "%lu,%s,%s,", m->uid, m->is_read ? "true" : "false",
                     m->is_starred ? "true" : "false") < 0) ok = 0;
-            const char *fields[] = {m->date, m->from, m->subject, m->body};
-            for (size_t j = 0; ok && j < 4; ++j) {
+            const char *fields[] = {m->date, m->from, m->subject, m->body,
+                mail_application_body_availability(m)};
+            for (size_t j = 0; ok && j < 5; ++j) {
                 if (fputc('"', file) == EOF) { ok = 0; break; }
                 for (const char *p = fields[j]; *p; ++p) {
                     if (*p == '"' && fputc('"', file) == EOF) { ok = 0; break; }
                     if (fputc(*p, file) == EOF) { ok = 0; break; }
                 }
-                if (fputc('"', file) == EOF || fputc(j == 3 ? '\n' : ',', file) == EOF) ok = 0;
+                if (fputc('"', file) == EOF || fputc(j == 4 ? '\n' : ',', file) == EOF) ok = 0;
             }
         }
     } else {
@@ -3724,6 +3744,10 @@ static int write_export_file(const char *path, const char *format)
             json_object_object_add(item, "from", json_object_new_string(m->from));
             json_object_object_add(item, "subject", json_object_new_string(m->subject));
             json_object_object_add(item, "body", json_object_new_string(m->body));
+            json_object_object_add(item, "body_availability",
+                json_object_new_string(mail_application_body_availability(m)));
+            json_object_object_add(item, "cached_body_bytes", json_object_new_int((int)strlen(m->body)));
+            json_object_object_add(item, "cache_body_limit", json_object_new_int(MAILCLI_MESSAGE_BODY_LIMIT - 1));
             json_object_array_add(array, item);
         }
         if (ok && fputs(json_object_to_json_string_ext(array, JSON_C_TO_STRING_PRETTY), file) < 0) ok = 0;
