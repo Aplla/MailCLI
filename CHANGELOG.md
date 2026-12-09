@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0
+
+- Bound remote IMAP search to four concurrent header responses, with a 2 MiB response limit and a 16 MiB aggregate buffer-capacity budget; release buffers between batches.
+- Reject incomplete searches and synchronization snapshots instead of publishing partial message lists. Preserve the previous cache and distinguish incomplete synchronization from complete results and other errors.
+- Reject missing or malformed IMAP SEARCH results instead of interpreting them as an empty mailbox or a truncated UID list.
+- Report incomplete synchronization in CLI/TUI; retain the CLI's explicit cached fallback when a local copy exists, and return failure when it does not.
+- Add simulated TLS coverage for multiple batches, response/budget limits, injected allocation failures, rejected/disconnected FETCH, malformed SEARCH, and UIDVALIDITY changes; test cache preservation in both interfaces.
+- Complete cooperative cancellation for remote search, message bodies, attachments, EML export and message actions; stop remaining UIDs after cancellation and join workers before clearing state.
+- Run IMAP authentication and OAuth authorization/renewal in an owned worker, with a responsive modal TUI for progress, resize, cancellation and confirmation codes; keep ncurses and SQLite out of the worker.
+- Make OAuth HTTP requests, callback waits, device polling and credential-service calls cancelable; derive token renewal deadlines from `expires_in` with a safety margin and conservative fallback.
+- Invalidate access tokens after recognized authentication rejections for subsequent renewal without automatically repeating sends/actions. Fix device-code notices reading JSON strings after freeing their owner.
+- Test worker lifecycle, cancellation during live TLS transfers/HTTP token requests, OAuth timeout/expiry, confirmation-code cancellation, TUI escape/resize and cancellation between message actions.
+
 ## 2.0.0
 
 - Add a common `--json` result envelope for CLI commands, bounded in-memory output capture, normalized exit codes and noninteractive authentication behavior.

@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "oauth.h"
+#include "network.h"
+#include <errno.h>
+#include <time.h>
 
 #include <curl/curl.h>
 #include <ctype.h>
@@ -35,6 +38,58 @@ static const SecretSchema token_schema = {
     .reserved4 = NULL, .reserved5 = NULL, .reserved6 = NULL, .reserved7 = NULL
 };
 
+static _Thread_local OAuthOptions *operation;
+#ifdef MAILCLI_OAUTH_TESTING
+static _Thread_local const char *test_ca_file;
+static _Thread_local long test_http_timeout = 30;
+#endif
+
+static GCancellable *operation_cancellable(void)
+{ return operation ? operation->cancellable : NULL; }
+
+static int oauth_cancelled(void)
+{ GCancellable *cancel = operation_cancellable(); return cancel && g_cancellable_is_cancelled(cancel); }
+
+static int oauth_transfer_progress(void *ctx, curl_off_t a, curl_off_t b,
+                                   curl_off_t c, curl_off_t d)
+{
+    (void)ctx; (void)a; (void)b; (void)c; (void)d;
+    return oauth_cancelled();
+}
+
+/* A cancellable wait shared by browser callbacks and device-code polling. */
+static int oauth_wait(int fd, int milliseconds)
+{
+    struct timespec start, now;
+    (void)clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        if (oauth_cancelled()) return -1;
+        (void)clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (elapsed >= milliseconds) return 0;
+        int remaining = milliseconds - (int)elapsed;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int result = poll(&pfd, fd >= 0 ? 1 : 0, remaining < 100 ? remaining : 100);
+        if (result > 0) return 1;
+        if (result < 0 && errno != EINTR) return -1;
+    }
+}
+
+static void oauth_notify(const char *message)
+{
+    if (operation && operation->notify) operation->notify(operation->context, message);
+    else fprintf(stderr, "%s\n", message);
+}
+
+time_t oauth_access_deadline(time_t now, long expires_in)
+{
+    long lifetime = expires_in > 0 ? expires_in : 300;
+    if (lifetime > 86400) lifetime = 86400;
+    long margin = lifetime / 10;
+    if (margin > 60) margin = 60;
+    return now + (time_t)(lifetime - margin);
+}
+
 static char secret_store_error[192];
 static char session_cache_email[512];
 static char session_refresh_token[4096];
@@ -66,6 +121,9 @@ static int http_post(const char *url, const char *body, HttpBuffer *out)
     rc = curl_easy_setopt(c, option, value); \
     if (rc != CURLE_OK) goto done; \
 } while (0)
+    if (oauth_cancelled()) goto done;
+    HTTP_SETOPT(CURLOPT_NOPROGRESS, 0L);
+    HTTP_SETOPT(CURLOPT_XFERINFOFUNCTION, oauth_transfer_progress);
     HTTP_SETOPT(CURLOPT_URL, url);
     HTTP_SETOPT(CURLOPT_POST, 1L);
     HTTP_SETOPT(CURLOPT_POSTFIELDS, body);
@@ -74,6 +132,10 @@ static int http_post(const char *url, const char *body, HttpBuffer *out)
     HTTP_SETOPT(CURLOPT_WRITEDATA, out);
     HTTP_SETOPT(CURLOPT_CONNECTTIMEOUT, 20L);
     HTTP_SETOPT(CURLOPT_TIMEOUT, 30L);
+#ifdef MAILCLI_OAUTH_TESTING
+    HTTP_SETOPT(CURLOPT_TIMEOUT, test_http_timeout);
+    if (test_ca_file) HTTP_SETOPT(CURLOPT_CAINFO, test_ca_file);
+#endif
     HTTP_SETOPT(CURLOPT_NOSIGNAL, 1L);
     HTTP_SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     HTTP_SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -96,7 +158,20 @@ static int token_response(const char *json, char *access, size_t cap, char *refr
     struct json_object *o = json_tokener_parse(json); const char *a, *r;
     if (!o) return -1;
     a = jstr(o, "access_token"); r = jstr(o, "refresh_token");
-    if (!a || strlen(a) >= cap || (r && strlen(r) >= rcap)) { json_object_put(o); return -1; }
+    if (!a || !a[0] || strlen(a) >= cap || (r && strlen(r) >= rcap)) { json_object_put(o); return -1; }
+    struct json_object *expires = NULL;
+    long lifetime = 300;
+    if (json_object_object_get_ex(o, "expires_in", &expires)) {
+        if (!json_object_is_type(expires, json_type_int) || json_object_get_int64(expires) <= 0) {
+            json_object_put(o); return -1;
+        }
+        int64_t value = json_object_get_int64(expires);
+        lifetime = value > 86400 ? 86400 : (long)value;
+    }
+    if (operation) {
+        operation->expires_in = lifetime;
+        operation->valid_until = oauth_access_deadline(time(NULL), lifetime);
+    }
     strcpy(access, a); if (r) strcpy(refresh, r); json_object_put(o); return 0;
 }
 static void oauth_error_code(const char *json, char *output, size_t capacity)
@@ -145,14 +220,14 @@ static void account_key(const char *email, char key[512])
     key[i] = '\0';
 }
 static char *secret_get(const char *email, const char *kind)
-{ char key[512]; account_key(email,key); return secret_password_lookup_sync(&token_schema, NULL, NULL, "account", key, "kind", kind, NULL); }
+{ char key[512]; account_key(email,key); return secret_password_lookup_sync(&token_schema, operation_cancellable(), NULL, "account", key, "kind", kind, NULL); }
 static int secret_put(const char *email, const char *kind, const char *value)
 {
     char key[512];
     GError *error = NULL;
     account_key(email, key);
     if (secret_password_store_sync(&token_schema, SECRET_COLLECTION_DEFAULT,
-            "Credencial mailcli", value, NULL, &error,
+            "Credencial mailcli", value, operation_cancellable(), &error,
             "account", key, "kind", kind, NULL)) {
         secret_store_error[0] = '\0';
         if (error) g_error_free(error);
@@ -354,6 +429,8 @@ static int refresh_token(const Account *a, const char *refresh, const char *clie
 
 static int read_confirmation_code(char *code, size_t capacity)
 {
+    if (operation && operation->read_code)
+        return operation->read_code(operation->context, code, capacity);
     struct termios old, hidden;
     if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &old) != 0) return -1;
     hidden = old; hidden.c_lflag &= (tcflag_t)~ECHO;
@@ -450,10 +527,11 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
         execlp("xdg-open", "xdg-open", auth, (char *)NULL); _exit(127);
     }
     if (child < 0) { set_error(error, ecap, "Não foi possível abrir o navegador (xdg-open)."); goto done; }
-    struct pollfd waitfd = {fd, POLLIN, 0};
-    if (poll(&waitfd, 1, 300000) <= 0) { set_error(error, ecap, "Tempo esgotado aguardando autorização OAuth."); goto done; }
+    oauth_notify("Aguardando autorização no navegador; Esc cancela.");
+    if (oauth_wait(fd, 300000) <= 0) { set_error(error, ecap, "Tempo esgotado aguardando autorização OAuth."); goto done; }
     client = accept(fd, NULL, NULL); if (client < 0) { set_error(error, ecap, "Não foi possível aceitar o retorno do navegador no callback local."); goto done; }
-    ssize_t nr = recv(client, request, sizeof(request)-1, 0);
+    if (oauth_wait(client, 30000) <= 0) { set_error(error, ecap, "Callback OAuth cancelado ou sem resposta."); goto done; }
+    ssize_t nr = recv(client, request, sizeof(request)-1, MSG_DONTWAIT);
     if (nr <= 0) { set_error(error, ecap, "O navegador abriu o callback local sem enviar a resposta OAuth."); goto done; }
     request[nr] = '\0';
     char *query = strchr(request, '?'), *end = query ? strchr(query, ' ') : NULL;
@@ -467,7 +545,7 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
     char *decoded_code = curl_easy_unescape(c, codepos, 0, NULL), *decoded_state = curl_easy_unescape(c, statepos, 0, NULL);
     if (!decoded_code || !decoded_state || strcmp(decoded_state, state) != 0) { curl_free(decoded_code);curl_free(decoded_state); set_error(error, ecap, "Resposta OAuth inválida: o state do callback não confere."); goto done; }
     { const char *msg = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nAutorização concluída. Pode voltar ao mailcli.\n";
-      (void)send(client, msg, strlen(msg), MSG_NOSIGNAL); }
+      (void)send(client, msg, strlen(msg), MSG_NOSIGNAL | MSG_DONTWAIT); }
     char *id2 = form(c, a->oauth_client_id), *cod = form(c, decoded_code), *ver = form(c, verifier), *rd = form(c, redirect), *cs = client_secret && *client_secret ? form(c, client_secret) : NULL;
     curl_free(decoded_code);curl_free(decoded_state);
     if (!id2 || !cod || !ver || !rd) {
@@ -558,13 +636,17 @@ static int device_code(const Account *a, const char *client_secret, char *access
             set_error(error, ecap, "Microsoft retornou um código de dispositivo inválido.");
             return -1;
         }
-    char device[2048]; (void)snprintf(device,sizeof(device),"%s",dc); json_object_put(o);
-    fprintf(stderr,"Abra %s e informe o código %s\nAguardando autorização (limite %d segundos)...\n",uri,uc,expires);
+    char device[2048], notice[768];
+    (void)snprintf(device,sizeof(device),"%s",dc);
+    (void)snprintf(notice, sizeof(notice), "Abra %s e informe o código %s (limite %d segundos).", uri, uc, expires);
+    oauth_notify(notice);
+    json_object_put(o);
     char *clientid=form(c,a->oauth_client_id), *dev=form(c,device);
     if (!clientid||!dev) {curl_free(clientid);curl_free(dev);curl_easy_cleanup(c);return -1;}
     int elapsed=0, rc=-1;
     while (elapsed < expires) {
-        sleep((unsigned)interval); elapsed += interval;
+        if (oauth_wait(-1, interval * 1000) < 0) break;
+        elapsed += interval;
         char poll[4096]; (void)snprintf(poll,sizeof(poll),"client_id=%s&device_code=%s&grant_type=urn:ietf:params:oauth:grant-type:device_code",clientid,dev);
         HttpBuffer result={0}; int h=http_post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token",poll,&result);
         wipe_memory(poll,sizeof(poll));
@@ -585,13 +667,13 @@ static int device_code(const Account *a, const char *client_secret, char *access
     return rc;
 }
 
-int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
+static int authorize_impl(const Account *account,
                     const char *client_secret_override, char *access, size_t cap,
                     char *error, size_t ecap)
 {
     char *refresh, *stored_client_secret; const char *client_secret;
     char new_refresh[4096]={0}; int rc=-1;
-    if (!db||!account||!access||!account->oauth_client_id||!account->oauth_client_id[0]) {set_error(error,ecap,"Configure o identificador do aplicativo com 'mailcli oauth-client EMAIL IDENTIFICADOR'.");return -1;}
+    if (!account||!access||!account->oauth_client_id||!account->oauth_client_id[0]) {set_error(error,ecap,"Configure o identificador do aplicativo com 'mailcli oauth-client EMAIL IDENTIFICADOR'.");return -1;}
     if (error && ecap) error[0] = '\0';
     refresh=secret_get_session(account->email,"refresh");
     stored_client_secret=secret_get_session(account->email,"client-secret");
@@ -617,7 +699,8 @@ int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
         goto done;
     }
     if (error && ecap) error[0] = '\0';
-    if (getenv("MAILCLI_NONINTERACTIVE") != NULL) {
+    if (oauth_cancelled()) goto done;
+    if ((operation && operation->refresh_only) || getenv("MAILCLI_NONINTERACTIVE") != NULL) {
         set_error(error, ecap, "Interactive OAuth login required; run mailcli login without --json first.");
         rc = -1;
         goto done;
@@ -657,3 +740,64 @@ int oauth_authorize(sqlite3 *db, const Account *account, char *access, size_t ca
 {
     return oauth_authorize_with_client_secret(db, account, NULL, access, cap, error, ecap);
 }
+
+int oauth_authorize_ex(const Account *account, const char *client_secret,
+    char *access, size_t cap, char *error, size_t ecap, OAuthOptions *options)
+{
+    if (!access || cap == 0) return -1;
+    access[0] = '\0';
+    if (options) { options->expires_in = 300; options->valid_until = 0; }
+    OAuthOptions *previous = operation;
+    operation = options;
+    int result = -1;
+    if (network_initialize() && !oauth_cancelled())
+        result = authorize_impl(account, client_secret, access, cap, error, ecap);
+    if (oauth_cancelled()) {
+        set_error(error, ecap, "Autorização cancelada.");
+        result = -1;
+    }
+    if (result != 0) wipe_memory(access, cap);
+    operation = previous;
+    return result;
+}
+
+int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
+    const char *client_secret, char *access, size_t cap, char *error, size_t ecap)
+{
+    if (!db) return -1;
+    return oauth_authorize_ex(account, client_secret, access, cap, error, ecap, NULL);
+}
+
+#ifdef MAILCLI_OAUTH_TESTING
+int oauth_test_post(const char *url, const char *ca, GCancellable *cancel, long timeout_seconds)
+{
+    OAuthOptions options = {.cancellable = cancel};
+    operation = &options;
+    test_ca_file = ca;
+    test_http_timeout = timeout_seconds;
+    HttpBuffer response = {0};
+    int result = network_initialize() ? http_post(url, "grant_type=synthetic", &response) : -1;
+    clear_http(&response);
+    operation = NULL;
+    test_ca_file = NULL;
+    test_http_timeout = 30;
+    return result;
+}
+int oauth_test_token(const char *json, OAuthOptions *options)
+{
+    char access[4096] = {0}, refresh[4096] = {0};
+    operation = options;
+    int result = token_response(json, access, sizeof(access), refresh, sizeof(refresh));
+    wipe_memory(access, sizeof(access)); wipe_memory(refresh, sizeof(refresh));
+    operation = NULL;
+    return result;
+}
+int oauth_test_wait(GCancellable *cancel)
+{
+    OAuthOptions options = {.cancellable = cancel};
+    operation = &options;
+    int result = oauth_wait(-1, 300000);
+    operation = NULL;
+    return result;
+}
+#endif

@@ -57,6 +57,16 @@ int mail_application_apply_action(const Account *account, const char *username,
                                   MailMessageAction action,
                                   char *error, size_t error_size)
 {
+    return mail_application_apply_action_cancelable(account, username, secret, oauth2,
+        mailbox, uid, action, error, error_size, NULL);
+}
+
+int mail_application_apply_action_cancelable(const Account *account, const char *username,
+                                  const char *secret, int oauth2,
+                                  const char *mailbox, unsigned long uid,
+                                  MailMessageAction action,
+                                  char *error, size_t error_size, atomic_bool *cancel_requested)
+{
     if (error != NULL && error_size > 0) error[0] = '\0';
     if (account == NULL || username == NULL || username[0] == '\0' ||
         secret == NULL || secret[0] == '\0' || mailbox == NULL || mailbox[0] == '\0' ||
@@ -64,8 +74,8 @@ int mail_application_apply_action(const Account *account, const char *username,
         set_error(error, error_size, "Invalid message action request.");
         return -1;
     }
-    return network_imap_message_action_mailbox(account, username, secret, oauth2,
-        mailbox, uid, action, error, error_size);
+    return network_imap_message_action_mailbox_cancelable(account, username, secret, oauth2,
+        mailbox, uid, action, error, error_size, cancel_requested);
 }
 
 int mail_application_list_mailboxes(const Account *account, const char *username,

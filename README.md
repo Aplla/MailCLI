@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/incoming-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/outgoing-SMTP-0B7285)
-![Version](https://img.shields.io/badge/version-2.0.0-2F9E44)
+![Version](https://img.shields.io/badge/version-2.1.0-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -35,6 +35,8 @@ The program connects to IMAP and SMTP servers, keeps a local cache for reading a
 | Export | CSV/JSON lists, EML messages, and encrypted backups of settings and accounts. |
 | Interface | Keyboard and mouse support, multiple accounts, background refresh, and configurable shortcuts. |
 | Languages | English (`en_US`), Portuguese (`pt_BR`), and Spanish (`es_ES`) in the CLI and TUI. |
+
+MailCLI 2.1.0 bounds remote search buffers and preserves the previous cache when synchronization is incomplete. See the [changelog](CHANGELOG.md#210). Authentication and OAuth renewal now run in a cancellable TUI worker, and message tasks support cooperative shutdown.
 
 MailCLI 2.0.0 adds a common CLI JSON envelope, visible cache availability, optional per-account IMAP APPEND for Sent copies, and local source/binary packages. A copy failure after SMTP acceptance is reported separately to prevent resending. See [release notes and remaining limitations](docs/RELEASE_2.0.0.md), [JSON scripting](docs/CLI_JSON.md) and [Sent configuration](docs/ENVIADOS.md).
 

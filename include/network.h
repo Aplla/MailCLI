@@ -4,6 +4,7 @@
 #include "storage.h"
 #include <stddef.h>
 #include <stdatomic.h>
+int network_initialize(void);
 
 typedef enum {
     MAIL_ACTION_MARK_READ,
@@ -13,6 +14,17 @@ typedef enum {
     MAIL_ACTION_DELETE,
     MAIL_ACTION_ARCHIVE
 } MailMessageAction;
+
+/* Mailbox synchronization results. Only COMPLETE publishes a usable snapshot.
+ * On ERROR/INCOMPLETE, count and UIDVALIDITY are zero; callers retain the old
+ * cache and must ignore the output array (which may contain staged messages).
+ * INCOMPLETE means UIDs were found but the requested snapshot was not obtained.
+ */
+typedef enum {
+    MAIL_SYNC_COMPLETE = 0,
+    MAIL_SYNC_ERROR = -1,
+    MAIL_SYNC_INCOMPLETE = -2
+} MailSyncStatus;
 
 static inline int network_imap_fetch_item_valid(int completed, int transport_ok, int cached,
                                                 int response_failed, int response_available)
@@ -74,10 +86,21 @@ int network_imap_fetch_message_full(const Account *account, const char *username
                                    unsigned long uid, MailMessage *message,
                                    char **body, size_t *body_length,
                                    char *error, size_t error_size);
+int network_imap_fetch_message_full_cancelable(const Account *account, const char *username,
+                                   const char *secret, int oauth2, const char *mailbox,
+                                   unsigned long uid, MailMessage *message,
+                                   char **body, size_t *body_length,
+                                   char *error, size_t error_size, atomic_bool *cancel_requested);
+/* Search returns 0 only when all selected headers were fetched; on failure,
+ * count is zero and the output array must be ignored. */
 int network_imap_search_mailbox(const Account *account, const char *username, const char *secret,
                                int oauth2, const char *mailbox, const char *query,
                                MailMessage *messages, size_t capacity, size_t *message_count,
                                char *error, size_t error_size);
+int network_imap_search_mailbox_cancelable(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, const char *query,
+                               MailMessage *messages, size_t capacity, size_t *message_count,
+                               char *error, size_t error_size, atomic_bool *cancel_requested);
 int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,
                                 int oauth2, char mailboxes[][256], size_t capacity, size_t *count,
                                 char *error, size_t error_size);
@@ -89,10 +112,18 @@ int network_imap_download_attachments(const Account *account, const char *userna
                                 int oauth2, const char *mailbox, unsigned long uid,
                                 const char *directory, char filenames[][256], size_t capacity,
                                 size_t *count, char *error, size_t error_size);
+int network_imap_download_attachments_cancelable(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char filenames[][256], size_t capacity,
+                                size_t *count, char *error, size_t error_size, atomic_bool *cancel_requested);
 int network_imap_export_message_eml(const Account *account, const char *username, const char *secret,
                                 int oauth2, const char *mailbox, unsigned long uid,
                                 const char *directory, char *filename, size_t filename_size,
                                 char *error, size_t error_size);
+int network_imap_export_message_eml_cancelable(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char *filename, size_t filename_size,
+                                char *error, size_t error_size, atomic_bool *cancel_requested);
 int network_smtp_send(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, char *error, size_t error_size);
@@ -118,5 +149,12 @@ int network_imap_message_action(const Account *account, const char *username, co
 int network_imap_message_action_mailbox(const Account *account, const char *username, const char *secret,
                                int oauth2, const char *mailbox, unsigned long uid, MailMessageAction action,
                                char *error, size_t error_size);
+int network_imap_message_action_mailbox_cancelable(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, unsigned long uid, MailMessageAction action,
+                               char *error, size_t error_size, atomic_bool *cancel_requested);
+
+int network_imap_authenticate_cancelable(const Account *account, const char *username,
+        const char *secret, int oauth2, char *error, size_t error_size,
+        atomic_bool *cancel_requested);
 
 #endif

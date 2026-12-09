@@ -29,6 +29,7 @@ static int refresh_token_check_calls;
 static int oauth_authorize_calls;
 static int imap_authenticate_calls;
 static int imap_fetch_calls;
+static int imap_fetch_result;
 
 int __wrap_oauth_login_mode_load(const char *email, char *mode, size_t capacity)
 {
@@ -137,6 +138,12 @@ int __wrap_network_imap_fetch_mailbox_cached(const Account *account, const char 
     (void)snprintf(messages[0].date, sizeof(messages[0].date), "%s", "2026-12-03");
     *message_count = 1;
     *uidvalidity = 123;
+    if (imap_fetch_result != 0) {
+        *message_count = 0;
+        *uidvalidity = 0;
+        (void)snprintf(error, error_size, "Sincronização incompleta; cache anterior preservado.");
+        return imap_fetch_result;
+    }
     return 0;
 }
 
@@ -578,6 +585,26 @@ int main(void)
     assert_no_auth_or_network_calls();
 
     char *online_args[] = {"mailcli", "inbox", TEST_EMAIL, "--limit", "1", NULL};
+    imap_fetch_result = MAIL_SYNC_INCOMPLETE;
+    assert(run_cli_captured(5, online_args, output, sizeof(output)) == 0);
+    assert(strstr(output, _("Aviso: sincronização incompleta; cache anterior preservado, exibindo a cópia local.\n")) != NULL);
+    assert(strstr(output, "Offline cached subject") != NULL);
+    assert(strstr(output, "Online test subject") == NULL);
+    /* A failed fetch in a different UIDVALIDITY generation must not replace DB state. */
+    sqlite3 *db = NULL;
+    MailMessage preserved = {0};
+    size_t preserved_count = 0;
+    unsigned long preserved_validity = 0;
+    assert(storage_open(&db, storage_default_path()) == 0);
+    assert(storage_messages_load_recent_mailbox(db, TEST_EMAIL, "INBOX", &preserved,
+        1, &preserved_count, &preserved_validity) == 0);
+    assert(preserved_count == 1 && preserved_validity == 77 && preserved.uid == 41);
+    assert(strstr(preserved.body, "Cached body") != NULL);
+    assert(sqlite3_close(db) == SQLITE_OK);
+    char *uncached_online_args[] = {"mailcli", "inbox", TEST_EMAIL, "--folder", "Archive", NULL};
+    assert(run_cli_captured(5, uncached_online_args, output, sizeof(output)) == 1);
+    assert(strstr(output, "Online test subject") == NULL);
+    imap_fetch_result = 0;
     reset_call_counts();
     assert(run_cli_captured(5, online_args, output, sizeof(output)) == 0);
     assert(strstr(output, "Online test subject") != NULL);

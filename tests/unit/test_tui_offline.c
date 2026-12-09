@@ -9,6 +9,101 @@
 static atomic_int sync_test_mode;
 static atomic_int sync_test_started;
 static atomic_int sync_test_finished;
+static int auth_test_wait;
+static int action_test_calls;
+
+int __wrap_network_imap_authenticate_cancelable(const Account *account, const char *username,
+    const char *secret, int oauth2, char *error, size_t error_size, atomic_bool *cancel)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)error; (void)error_size;
+    if (!auth_test_wait) _exit(41);
+    while (!atomic_load(cancel)) {
+        struct timespec delay = {.tv_nsec = 1000000};
+        (void)nanosleep(&delay, NULL);
+    }
+    return -1;
+}
+
+int __wrap_mail_application_apply_action_cancelable(const Account *account, const char *username,
+    const char *secret, int oauth2, const char *mailbox, unsigned long uid, MailMessageAction action,
+    char *error, size_t error_size, atomic_bool *cancel)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)mailbox;
+    (void)uid; (void)action; (void)error; (void)error_size;
+    action_test_calls++;
+    atomic_store(cancel, 1); /* First action was acknowledged; cancel remaining UIDs. */
+    return 0;
+}
+
+static void *await_cancel(void *context)
+{
+    atomic_bool *cancel = context;
+    while (!atomic_load(cancel)) {
+        struct timespec delay = {.tv_nsec = 1000000};
+        (void)nanosleep(&delay, NULL);
+    }
+    return NULL;
+}
+
+static void test_task_cancellation(void)
+{
+    MailSession session = {.oauth2 = 1, .oauth_access_valid_until = 12345};
+    invalidate_rejected_access(&session, "timeout");
+    assert(session.oauth_access_valid_until == 12345);
+    invalidate_rejected_access(&session, "Login denied");
+    assert(session.oauth_access_valid_until == 0);
+#define CHECK_STOP(task, stop) do { \
+    atomic_store(&(task).cancel_requested, 0); \
+    (task).active = 1; \
+    assert(pthread_create(&(task).thread, NULL, await_cancel, &(task).cancel_requested) == 0); \
+    stop(); \
+    assert(!(task).active && atomic_load(&(task).cancel_requested)); \
+} while (0)
+    CHECK_STOP(message_fetch_task, stop_message_fetch);
+    CHECK_STOP(attachment_download_task, stop_attachment_download);
+    CHECK_STOP(eml_export_task, stop_eml_export);
+    CHECK_STOP(inbox_search_task, stop_inbox_search);
+    CHECK_STOP(inbox_action_task, stop_inbox_action);
+#undef CHECK_STOP
+    InboxActionTask task = {.mutex = PTHREAD_MUTEX_INITIALIZER, .uid_count = 3,
+        .uids = {1, 2, 3}, .action = MAIL_ACTION_MARK_READ};
+    atomic_init(&task.cancel_requested, 0);
+    (void)inbox_action_worker(&task);
+    assert(action_test_calls == 1 && task.changed_count == 1 && task.changed_uids[0] == 1);
+    assert(task.done && task.status == 0);
+    assert(pthread_mutex_destroy(&task.mutex) == 0);
+}
+
+static void test_auth_dialog_cancel(const Account *account)
+{
+    struct winsize size = {.ws_row = 24, .ws_col = 100};
+    int terminal = -1;
+    pid_t child = forkpty(&terminal, NULL, NULL, &size);
+    assert(child >= 0);
+    if (child == 0) {
+        (void)setenv("TERM", "xterm-256color", 1);
+        assert(initscr() != NULL);
+        cbreak(); noecho(); keypad(stdscr, TRUE);
+        auth_test_wait = 1;
+        MailSession session = {.account = *account};
+        (void)snprintf(session.imap_username, sizeof(session.imap_username), "%s", account->email);
+        char token[4096] = {0}, error[256] = {0};
+        (void)ungetch(KEY_RESIZE);
+        int result = run_auth_dialog(&session, "synthetic-password", 0, 0,
+            token, sizeof(token), error, sizeof(error));
+        endwin();
+        _exit(result == -2 && token[0] == '\0' ? 0 : 1);
+    }
+    char output[2048];
+    assert(read(terminal, output, sizeof(output)) > 0);
+    assert(write(terminal, "\033", 1) == 1);
+    /* Drain the PTY so redraw output cannot block the child. */
+    while (read(terminal, output, sizeof(output)) > 0) {}
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    (void)close(terminal);
+}
 
 int __wrap_network_imap_authenticate(const Account *account, const char *username,
     const char *secret, int oauth2, char *error, size_t error_size)
@@ -23,7 +118,15 @@ int __wrap_network_imap_fetch_mailbox_cached_cancelable(const Account *account, 
     size_t capacity, size_t *message_count, unsigned long *uidvalidity,
     char *error, size_t error_size, atomic_bool *cancel_requested)
 {
-    if (atomic_load(&sync_test_mode)) {
+    if (atomic_load(&sync_test_mode) == 2) {
+        assert(capacity > 0);
+        messages[0].uid = 999;
+        *message_count = 0;
+        *uidvalidity = 0;
+        (void)snprintf(error, error_size, "Sincronização incompleta");
+        return MAIL_SYNC_INCOMPLETE;
+    }
+    if (atomic_load(&sync_test_mode) == 1) {
         atomic_store(&sync_test_started, 1);
         while (!atomic_load(cancel_requested)) {
             struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000L};
@@ -56,6 +159,39 @@ static void test_sync_shutdown_join(sqlite3 *db, const Account *account)
     stop_inbox_sync();
     assert(atomic_load(&sync_test_finished));
     assert(!inbox_sync_is_active());
+    atomic_store(&sync_test_mode, 0);
+}
+
+static void test_incomplete_sync_preserves_cache(sqlite3 *db, const Account *account)
+{
+    MailSession session = {.active = 1, .account = *account};
+    (void)snprintf(session.email, sizeof(session.email), "%s", account->email);
+    (void)snprintf(session.imap_username, sizeof(session.imap_username), "%s", account->email);
+    (void)snprintf(session.secret, sizeof(session.secret), "test-secret");
+    (void)snprintf(inbox_mailbox, sizeof(inbox_mailbox), "INBOX");
+    assert(storage_messages_load_recent_mailbox(db, account->email, inbox_mailbox,
+        inbox_messages, MAILCLI_INBOX_LIMIT, &inbox_message_count, &inbox_uidvalidity) == 0);
+    assert(inbox_message_count == 1 && inbox_uidvalidity == 991);
+    MailMessage original = inbox_messages[0];
+    atomic_store(&sync_test_mode, 2);
+    update_inbox(db, &session);
+    for (int attempt = 0; attempt < 200 && inbox_sync_is_active(); ++attempt) {
+        poll_inbox_sync(db, &session);
+        struct timespec delay = {.tv_sec = 0, .tv_nsec = 10000000L};
+        (void)nanosleep(&delay, NULL);
+    }
+    assert(!inbox_sync_is_active());
+    assert(inbox_message_count == 1 && inbox_uidvalidity == 991);
+    assert(memcmp(&inbox_messages[0], &original, sizeof(original)) == 0);
+    assert(strstr(inbox_notice, _("Sincronização incompleta; cache anterior preservado.")) != NULL);
+    MailMessage preserved = {0};
+    size_t count = 0;
+    unsigned long validity = 0;
+    assert(storage_messages_load_recent_mailbox(db, account->email, "INBOX",
+        &preserved, 1, &count, &validity) == 0);
+    assert(count == 1 && validity == 991 && preserved.uid == original.uid);
+    assert(strcmp(preserved.subject, original.subject) == 0);
+    assert(strcmp(preserved.body, original.body) == 0);
     atomic_store(&sync_test_mode, 0);
 }
 
@@ -134,7 +270,10 @@ int main(void)
     assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 991,
         &message, 1) == 0);
     test_sync_shutdown_join(db, &account);
+    test_incomplete_sync_preserves_cache(db, &account);
     test_sent_copy_result(db, &account);
+    test_task_cancellation();
+    test_auth_dialog_cancel(&account);
     sqlite3_close(db);
 
     struct winsize size = {.ws_row = 24, .ws_col = 100};

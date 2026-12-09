@@ -18,6 +18,9 @@ typedef struct {
 } Translation;
 
 static const Translation translations[] = {
+    {"Cancelando autenticação…", "Cancelling authentication…", "Cancelando autenticación…"},
+    {"Autenticando… Esc cancela", "Authenticating… Esc cancels", "Autenticando… Esc cancela"},
+    {"Código de confirmação: ", "Confirmation code: ", "Código de confirmación: "},
     {"[H] sem corpo [P] prévia [!] limite", "[H] no body [P] preview [!] limit", "[H] sin texto [P] vista [!] límite"},
     {"Cached preview; completeness is not guaranteed.", "Cached preview; completeness is not guaranteed.", "Vista previa en caché; no se garantiza que esté completa."},
     {"SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.", "SMTP aceptó el mensaje, pero no se confirmó la copia en Enviados. No lo reenvíe."},
@@ -277,7 +280,8 @@ static const Translation translations[] = {
     {"O servidor SMTP recusou o conteúdo da mensagem.", "The SMTP server rejected the message content.", "El servidor SMTP rechazó el contenido del mensaje."},
     {"O servidor SMTP recusou o envio. Confira a conta e as permissões de envio.", "The SMTP server rejected the message. Check the account and send permissions.", "El servidor SMTP rechazó el envío. Revise la cuenta y los permisos."},
     {"Atualizada, mas não foi possível salvar a cópia local.", "Updated, but could not save the local copy.", "Actualizado, pero no se pudo guardar la copia local."},
-    {"Caixa atualizada parcialmente; mensagens sem resposta ficaram na cópia local.", "Mailbox partially updated; messages without a server response remain in the local copy.", "Buzón actualizado parcialmente; los mensajes sin respuesta quedaron en la copia local."},
+    {"Sincronização incompleta; cache anterior preservado.", "Incomplete sync; previous cache preserved.", "Sincronización incompleta; caché anterior conservada."},
+    {"Aviso: sincronização incompleta; cache anterior preservado, exibindo a cópia local.\n", "Warning: incomplete sync; previous cache preserved, displaying the local copy.\n", "Aviso: sincronización incompleta; caché anterior conservada, mostrando la copia local.\n"},
     {"%zu nova(s) mensagem(ns) em %.64s", "%zu new message(s) in %.64s", "%zu mensaje(s) nuevo(s) en %.64s"},
     {"Falha ao atualizar: %.82s", "Refresh failed: %.82s", "Falló la actualización: %.82s"},
     {"Não foi possível alterar a mensagem no servidor.", "Could not change the message on the server.", "No se pudo cambiar el mensaje en el servidor."},

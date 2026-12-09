@@ -2,6 +2,25 @@
 #define MAILCLI_OAUTH_H
 #include "storage.h"
 #include <stddef.h>
+#include <gio/gio.h>
+#include <time.h>
+
+typedef struct {
+    GCancellable *cancellable;
+    void (*notify)(void *context, const char *message);
+    int (*read_code)(void *context, char *code, size_t capacity);
+    void *context;
+    int refresh_only;
+    long expires_in; /* Output: seconds; absent expires_in uses a conservative 300s. */
+    time_t valid_until; /* Output: deadline with renewal margin, set on token receipt. */
+} OAuthOptions;
+
+/* No SQLite/UI access. Callbacks execute in the caller's thread. The TUI runs
+ * one authorization worker at a time and joins it before clearing credentials. */
+int oauth_authorize_ex(const Account *account, const char *client_secret,
+    char *access, size_t capacity, char *error, size_t error_capacity,
+    OAuthOptions *options);
+time_t oauth_access_deadline(time_t now, long expires_in);
 int oauth_authorize(sqlite3 *db, const Account *account, char *access_token,
                     size_t token_capacity, char *error, size_t error_capacity);
 int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,

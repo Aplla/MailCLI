@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "network.h"
+#include "oauth.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -10,6 +11,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
+#include <poll.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +23,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-typedef enum { TEST_IMAP, TEST_SMTP } TestProtocol;
+typedef enum { TEST_IMAP, TEST_SMTP, TEST_HTTP } TestProtocol;
+int oauth_test_post(const char *url, const char *ca, GCancellable *cancel, long timeout_seconds);
 
 typedef struct {
     int listener;
@@ -29,12 +33,22 @@ typedef struct {
     int reject_auth;
     int disconnect_after_greeting;
     int stall_after_greeting;
+    atomic_bool stalled;
     int malformed_reply_after_greeting;
     int malformed_greeting;
     int sync_mode;
     int remote_read;
     int remote_starred;
     int oversized_flags;
+    int batch_mode;
+    unsigned int search_total;
+    unsigned long fail_uid;
+    int disconnect_fetch;
+    unsigned long large_uid;
+    size_t header_size;
+    size_t large_size;
+    int malformed_search;
+    atomic_bool stop;
     int smtp_send_mode;
     int reject_recipient;
     int reject_data;
@@ -49,6 +63,9 @@ typedef struct {
 static int loopback_unavailable;
 static int next_stall_after_greeting;
 static int next_malformed_reply_after_greeting;
+
+void network_test_buffer_configure(size_t budget, size_t allocations_left);
+void network_test_buffer_metrics(size_t *live, size_t *peak);
 
 static int ssl_write_bytes(SSL *ssl, const void *data, size_t length)
 {
@@ -118,7 +135,7 @@ static void imap_serve(SSL *ssl, TestServer *server)
     }
     if (ssl_write_all(ssl, "* OK local test server ready\r\n") != 0) return;
     if (server->disconnect_after_greeting) return;
-    if (server->stall_after_greeting) { sleep(3); return; }
+    if (server->stall_after_greeting) { atomic_store(&server->stalled, 1); sleep(3); return; }
     while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
         tag[0] = '\0';
         (void)sscanf(line, "%31s", tag);
@@ -185,6 +202,70 @@ static void imap_serve(SSL *ssl, TestServer *server)
             char response[160];
             (void)snprintf(response, sizeof(response),
                 "* 1 EXISTS\r\n* OK [UIDVALIDITY 4242] selected\r\n%s OK select complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->batch_mode && strstr(line, "UID SEARCH ") != NULL) {
+            if (server->malformed_search) {
+                char response[128];
+                (void)snprintf(response, sizeof(response), "%s%s OK search complete\r\n",
+                    server->malformed_search == 1 ? "" : "* SEARCH 1 2 invalid\r\n", tag);
+                if (ssl_write_all(ssl, response) != 0) return;
+                continue;
+            }
+            if (ssl_write_all(ssl, "* SEARCH") != 0) return;
+            for (unsigned int uid = 1; uid <= server->search_total; ++uid) {
+                char item[32];
+                (void)snprintf(item, sizeof(item), " %u", uid);
+                if (ssl_write_all(ssl, item) != 0) return;
+            }
+            char response[96];
+            (void)snprintf(response, sizeof(response), "\r\n%s OK search complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->batch_mode && strstr(line, "UID FETCH ") != NULL &&
+                   strstr(line, "BODY.PEEK[HEADER]") != NULL) {
+            unsigned long uid = 0;
+            assert(sscanf(strstr(line, "UID FETCH "), "UID FETCH %lu", &uid) == 1);
+            char response[160];
+            if (uid == server->fail_uid) {
+                if (server->disconnect_fetch) return;
+                (void)snprintf(response, sizeof(response), "%s NO fetch rejected\r\n", tag);
+                if (ssl_write_all(ssl, response) != 0) return;
+                continue;
+            }
+            size_t length = uid == server->large_uid ? server->large_size : server->header_size;
+            char prefix[256];
+            int prefix_length = snprintf(prefix, sizeof(prefix),
+                "From: sender@example.invalid\r\nSubject: Message %lu\r\nX-Padding: ", uid);
+            assert(prefix_length > 0 && (size_t)prefix_length < sizeof(prefix));
+            assert(length >= (size_t)prefix_length + 4);
+            (void)snprintf(response, sizeof(response),
+                "* %lu FETCH (UID %lu FLAGS (\\Seen) BODY[HEADER] {%zu}\r\n", uid, uid, length);
+            if (ssl_write_all(ssl, response) != 0 || ssl_write_all(ssl, prefix) != 0) return;
+            size_t padding = length - (size_t)prefix_length - 4;
+            char chunk[16384];
+            memset(chunk, 'x', sizeof(chunk));
+            while (padding > 0) {
+                size_t amount = padding < sizeof(chunk) ? padding : sizeof(chunk);
+                if (ssl_write_bytes(ssl, chunk, amount) != 0) return;
+                padding -= amount;
+            }
+            (void)snprintf(response, sizeof(response), "\r\n\r\n)\r\n%s OK fetch complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->batch_mode && strstr(line, "UID FETCH ") != NULL &&
+                   strstr(line, "(UID FLAGS)") != NULL) {
+            char *cursor = strstr(line, "UID FETCH ") + strlen("UID FETCH ");
+            char response[128];
+            do {
+                char *end = NULL;
+                unsigned long uid = strtoul(cursor, &end, 10);
+                assert(end != cursor && uid > 0);
+                (void)snprintf(response, sizeof(response),
+                    "* 1 FETCH (UID %lu FLAGS (\\Seen))\r\n", uid);
+                if (ssl_write_all(ssl, response) != 0) return;
+                cursor = end;
+                if (*cursor != ',') break;
+                cursor++;
+            } while (*cursor);
+            (void)snprintf(response, sizeof(response), "%s OK flags complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "UID SEARCH UNDELETED") != NULL) {
             char response[96];
@@ -309,6 +390,26 @@ static void smtp_serve(SSL *ssl, TestServer *server)
     }
 }
 
+typedef struct {
+    TestServer *server;
+    SSL_CTX *ssl_context;
+    int client;
+} TestConnection;
+
+static void *serve_connection(void *context)
+{
+    TestConnection *connection = context;
+    struct timeval timeout = {.tv_sec = 4, .tv_usec = 0};
+    (void)setsockopt(connection->client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(connection->client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    SSL *ssl = SSL_new(connection->ssl_context);
+    assert(ssl != NULL && SSL_set_fd(ssl, connection->client) == 1);
+    if (SSL_accept(ssl) == 1) imap_serve(ssl, connection->server);
+    SSL_free(ssl);
+    (void)close(connection->client);
+    return NULL;
+}
+
 static void *test_server_run(void *context)
 {
     TestServer *server = context;
@@ -316,6 +417,28 @@ static void *test_server_run(void *context)
     assert(ssl_context != NULL);
     assert(SSL_CTX_use_certificate_file(ssl_context, server->certificate_path, SSL_FILETYPE_PEM) == 1);
     assert(SSL_CTX_use_PrivateKey_file(ssl_context, server->key_path, SSL_FILETYPE_PEM) == 1);
+    if (server->batch_mode) {
+        TestConnection connections[32];
+        pthread_t threads[32];
+        size_t count = 0;
+        while (!atomic_load(&server->stop)) {
+            struct pollfd listener = {.fd = server->listener, .events = POLLIN};
+            int ready = poll(&listener, 1, 50);
+            if (ready < 0 && errno == EINTR) continue;
+            assert(ready >= 0);
+            if (ready == 0) continue;
+            assert(count < sizeof(connections) / sizeof(connections[0]));
+            int client = accept(server->listener, NULL, NULL);
+            assert(client >= 0);
+            connections[count] = (TestConnection){server, ssl_context, client};
+            assert(pthread_create(&threads[count], NULL, serve_connection, &connections[count]) == 0);
+            count++;
+        }
+        for (size_t i = 0; i < count; ++i) assert(pthread_join(threads[i], NULL) == 0);
+        (void)close(server->listener);
+        SSL_CTX_free(ssl_context);
+        return NULL;
+    }
     int client = accept(server->listener, NULL, NULL);
     assert(client >= 0);
     struct timeval timeout = {.tv_sec = 4, .tv_usec = 0};
@@ -324,7 +447,8 @@ static void *test_server_run(void *context)
     SSL *ssl = SSL_new(ssl_context);
     assert(ssl != NULL && SSL_set_fd(ssl, client) == 1);
     if (SSL_accept(ssl) == 1) {
-        if (server->protocol == TEST_IMAP) imap_serve(ssl, server);
+        if (server->protocol == TEST_HTTP) { atomic_store(&server->stalled, 1); sleep(3); }
+        else if (server->protocol == TEST_IMAP) imap_serve(ssl, server);
         else smtp_serve(ssl, server);
     }
     SSL_free(ssl);
@@ -404,13 +528,14 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
         perror("bind loopback test server");
         abort();
     }
-    assert(listen(server->listener, 1) == 0);
+    assert(listen(server->listener, 16) == 0);
     assert(getsockname(server->listener, (struct sockaddr *)&address, &address_length) == 0);
     server->port = ntohs(address.sin_port);
     server->protocol = protocol;
     server->reject_auth = reject_auth;
     server->disconnect_after_greeting = disconnect_after_greeting;
     server->stall_after_greeting = next_stall_after_greeting;
+    atomic_init(&server->stalled, 0);
     next_stall_after_greeting = 0;
     server->malformed_reply_after_greeting = next_malformed_reply_after_greeting;
     next_malformed_reply_after_greeting = 0;
@@ -740,6 +865,186 @@ static void run_sent_copy_case(const char *certificate, const char *key,
     if (!reject && trust_imap) assert(strcmp(smtp.received_message, imap.received_message) == 0);
 }
 
+/* Fail UID 5 after the first complete batch (UIDs 9..6). */
+typedef enum {
+    BATCH_OK, BATCH_OVERSIZED, BATCH_REJECTED, BATCH_DISCONNECTED,
+    BATCH_BUDGET_EXHAUSTED, BATCH_ALLOCATION_FAILED,
+    BATCH_MISSING_SEARCH, BATCH_MALFORMED_SEARCH
+} BatchScenario;
+
+static void run_batch_case(int search, BatchScenario scenario, unsigned int total,
+                           size_t capacity, unsigned long cached_validity,
+                           const char *certificate_path, const char *key_path)
+{
+    unsigned long failing_uid = total > 4 ? total - 4 : 1;
+    TestServer server = {.batch_mode = 1, .search_total = total,
+        .header_size = scenario == BATCH_OK ? 640U * 1024U : 256U};
+    if (scenario == BATCH_MISSING_SEARCH || scenario == BATCH_MALFORMED_SEARCH)
+        server.malformed_search = scenario == BATCH_MISSING_SEARCH ? 1 : 2;
+    if (scenario == BATCH_REJECTED || scenario == BATCH_DISCONNECTED)
+        server.fail_uid = failing_uid;
+    server.disconnect_fetch = scenario == BATCH_DISCONNECTED;
+    if (scenario == BATCH_OVERSIZED || scenario == BATCH_BUDGET_EXHAUSTED) {
+        server.large_uid = failing_uid;
+        server.large_size = scenario == BATCH_OVERSIZED ? 2U * 1024U * 1024U + 4096U : 32768U;
+    }
+    atomic_init(&server.stop, 0);
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, certificate_path, ""};
+    MailMessage cached = {.uid = 9, .is_read = 0, .is_starred = 1};
+    (void)snprintf(cached.subject, sizeof(cached.subject), "Original cached subject");
+    (void)snprintf(cached.body, sizeof(cached.body), "Original cached body");
+    MailMessage original = cached;
+    MailMessage *messages = calloc(capacity, sizeof(*messages));
+    assert(messages != NULL);
+    size_t count = 99;
+    unsigned long uidvalidity = 99;
+    char error[256] = {0};
+    size_t budget = scenario == BATCH_BUDGET_EXHAUSTED ? 16384U : 16U * 1024U * 1024U;
+    network_test_buffer_configure(budget, scenario == BATCH_ALLOCATION_FAILED ? 4 : SIZE_MAX);
+    int result = search
+        ? network_imap_search_mailbox(&account, "test-user", "test-password", 0,
+            "INBOX", "test", messages, capacity, &count, error, sizeof(error))
+        : network_imap_fetch_mailbox_cached(&account, "test-user", "test-password", 0,
+            "INBOX", &cached, 1, cached_validity, messages, capacity, &count,
+            &uidvalidity, error, sizeof(error));
+    atomic_store(&server.stop, 1);
+    assert(pthread_join(thread, NULL) == 0);
+    size_t live, peak;
+    network_test_buffer_metrics(&live, &peak);
+    assert(live == 0 && peak <= budget);
+    assert(memcmp(&cached, &original, sizeof(cached)) == 0);
+    if (scenario == BATCH_OK) {
+        if (result != 0) fprintf(stderr, "Batch case failed: %s\n", error);
+        assert(result == 0 && count == (total < capacity ? total : capacity));
+        /* Nine 640 KiB responses would retain >=9 MiB without batch release. */
+        assert(peak <= 4U * 1024U * 1024U);
+        if (total > 0) assert(peak >= 1024U * 1024U);
+        else assert(peak == 0);
+        if (!search) assert(uidvalidity == 4242);
+        for (size_t i = 0; i < count; ++i) {
+            assert(messages[i].uid == total - i);
+            if (!search && cached_validity == 4242 && messages[i].uid == cached.uid) {
+                assert(strcmp(messages[i].subject, cached.subject) == 0);
+                assert(strcmp(messages[i].body, cached.body) == 0);
+                assert(messages[i].is_read && !messages[i].is_starred);
+            } else {
+                char subject[64];
+                (void)snprintf(subject, sizeof(subject), "Message %lu", messages[i].uid);
+                assert(strcmp(messages[i].subject, subject) == 0);
+            }
+        }
+    } else {
+        assert(result == (search || server.malformed_search ? -1 : MAIL_SYNC_INCOMPLETE));
+        assert(count == 0 && error[0] != '\0');
+        if (!search) assert(uidvalidity == 0);
+    }
+    network_test_buffer_configure(0, SIZE_MAX);
+    free(messages);
+}
+
+typedef struct {
+    Account account;
+    atomic_bool cancel;
+    GCancellable *cancellable;
+    int operation, result;
+    const char *directory;
+} CancelCase;
+
+static void *cancel_transfer(void *context)
+{
+    CancelCase *test = context;
+    MailMessage message = {0};
+    char *body = NULL, error[256] = {0}, filenames[2][256];
+    size_t length = 0, count = 0;
+    switch (test->operation) {
+    case 6:
+    case 7: {
+        char url[128];
+        (void)snprintf(url, sizeof(url), "https://127.0.0.1:%d/token", test->account.imap_port);
+        test->result = oauth_test_post(url, test->account.tls_ca_file, test->cancellable,
+            test->operation == 7 ? 2 : 30);
+        break;
+    }
+    case 0:
+        test->result = network_imap_authenticate_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, error, sizeof(error), &test->cancel);
+        break;
+    case 1:
+        test->result = network_imap_fetch_message_full_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, "INBOX", 10, &message, &body,
+            &length, error, sizeof(error), &test->cancel);
+        assert(body == NULL && length == 0);
+        break;
+    case 2:
+        test->result = network_imap_search_mailbox_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, "INBOX", "test", &message,
+            1, &count, error, sizeof(error), &test->cancel);
+        assert(count == 0);
+        break;
+    case 3:
+        test->result = network_imap_download_attachments_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, "INBOX", 10, test->directory,
+            filenames, 2, &count, error, sizeof(error), &test->cancel);
+        assert(count == 0);
+        break;
+    case 4:
+        test->result = network_imap_export_message_eml_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, "INBOX", 10, test->directory,
+            filenames[0], sizeof(filenames[0]), error, sizeof(error), &test->cancel);
+        assert(filenames[0][0] == '\0');
+        break;
+    case 5:
+        test->result = network_imap_message_action_mailbox_cancelable(&test->account,
+            "test-user", "synthetic-password", 0, "INBOX", 10, MAIL_ACTION_MARK_READ,
+            error, sizeof(error), &test->cancel);
+        break;
+    default: assert(0);
+    }
+    assert(test->result != 0);
+    if (test->operation == 0)
+        assert(strstr(error, "abort") != NULL || strstr(error, "cancel") != NULL);
+    return NULL;
+}
+
+static void run_cancel_transfer_case(int operation, const char *directory,
+                                     const char *certificate_path, const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t server_thread, transfer_thread;
+    next_stall_after_greeting = 1;
+    if (start_server(&server, operation >= 6 ? TEST_HTTP : TEST_IMAP, 0, 0, 0, 1, 0, 0, 0,
+            certificate_path, key_path, &server_thread) != 0) return;
+    CancelCase test = {.account = {"test@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS,
+        MAIL_SECURITY_IMPLICIT_TLS, certificate_path, ""}, .operation = operation, .directory = directory};
+    atomic_init(&test.cancel, 0);
+    test.cancellable = g_cancellable_new();
+    assert(pthread_create(&transfer_thread, NULL, cancel_transfer, &test) == 0);
+    for (int i = 0; i < 2000 && !atomic_load(&server.stalled); ++i) {
+        struct timespec delay = {.tv_nsec = 1000000};
+        (void)nanosleep(&delay, NULL);
+    }
+    assert(atomic_load(&server.stalled)); /* TLS connected: cancellation is in flight. */
+    struct timespec before, after;
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    if (operation != 7) {
+        atomic_store(&test.cancel, 1);
+        g_cancellable_cancel(test.cancellable);
+    }
+    assert(pthread_join(transfer_thread, NULL) == 0);
+    assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    double elapsed = (double)(after.tv_sec - before.tv_sec) + (double)(after.tv_nsec - before.tv_nsec) / 1e9;
+    assert(elapsed < 2.5);
+    if (operation == 7) assert(elapsed >= 0.5);
+    assert(pthread_join(server_thread, NULL) == 0);
+    g_object_unref(test.cancellable);
+}
+
 int main(void)
 {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -776,6 +1081,18 @@ int main(void)
     run_sync_flags_case(0, 0, certificate_path, key_path);
     run_sync_flags_case(1, 0, certificate_path, key_path);
     run_oversized_flags_response_case(certificate_path, key_path);
+    run_batch_case(1, BATCH_OK, 0, 9, 0, certificate_path, key_path);
+    run_batch_case(1, BATCH_OK, 9, 3, 0, certificate_path, key_path);
+    run_batch_case(1, BATCH_OK, 9, 9, 0, certificate_path, key_path);
+    for (int scenario = BATCH_OVERSIZED; scenario <= BATCH_MALFORMED_SEARCH; ++scenario) {
+        run_batch_case(1, (BatchScenario)scenario, 9, 9, 0, certificate_path, key_path);
+        run_batch_case(0, (BatchScenario)scenario, 9, 9, 4242, certificate_path, key_path);
+        run_batch_case(0, (BatchScenario)scenario, 9, 9, 4241, certificate_path, key_path);
+    }
+    run_batch_case(0, BATCH_OK, 9, 9, 4242, certificate_path, key_path);
+    run_batch_case(0, BATCH_OK, 9, 9, 4241, certificate_path, key_path);
+    for (int operation = 0; operation < 8; ++operation)
+        run_cancel_transfer_case(operation, attachment_directory, certificate_path, key_path);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 0);
     run_attachment_download_case(certificate_path, key_path, attachment_directory, 1);
     run_binary_attachment_download_case(certificate_path, key_path, attachment_directory);

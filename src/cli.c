@@ -1052,7 +1052,9 @@ static int fetch_mailbox(CliSession *session, const char *mailbox, const char *q
             memcpy(messages, cached, cached_count * sizeof(*messages));
             *count = cached_count;
             *uidvalidity = cached_validity;
-            fputs("Aviso: servidor indisponível; exibindo a cópia local.\n", stderr);
+            fputs(result == MAIL_SYNC_INCOMPLETE
+                ? "Aviso: sincronização incompleta; cache anterior preservado, exibindo a cópia local.\n"
+                : "Aviso: servidor indisponível; exibindo a cópia local.\n", stderr);
             result = 0;
         }
     }

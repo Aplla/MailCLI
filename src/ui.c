@@ -4,6 +4,7 @@
 #include "storage.h"
 #include "network.h"
 #include "oauth.h"
+#include "auth_task.h"
 #include "i18n.h"
 
 #include <ctype.h>
@@ -265,6 +266,7 @@ static InboxSyncTask inbox_sync_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
+    atomic_bool cancel_requested;
     int active;
     int done;
     int discard_result;
@@ -283,6 +285,7 @@ static InboxSearchTask inbox_search_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
+    atomic_bool cancel_requested;
     int active;
     int done;
     int status;
@@ -300,6 +303,7 @@ static MessageFetchTask message_fetch_task = {.mutex = PTHREAD_MUTEX_INITIALIZER
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
+    atomic_bool cancel_requested;
     int active;
     int done;
     int discard_result;
@@ -321,6 +325,7 @@ static InboxActionTask inbox_action_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
+    atomic_bool cancel_requested;
     int active;
     int done;
     int status;
@@ -358,6 +363,7 @@ static SmtpSendTask smtp_send_task = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 typedef struct {
     pthread_t thread;
     pthread_mutex_t mutex;
+    atomic_bool cancel_requested;
     int active;
     int done;
     int status;
@@ -394,6 +400,19 @@ static int inbox_sync_is_active(void)
     int active = inbox_sync_task.active;
     (void)pthread_mutex_unlock(&inbox_sync_task.mutex);
     return active;
+}
+
+static char rejected_oauth_account[256]; /* UI thread only. */
+
+static int auth_rejected(const char *error)
+{
+    return error && (strstr(error, "Login denied") || strstr(error, "Authentication") ||
+        strstr(error, "AUTHENTICATIONFAILED") || strstr(error, "535"));
+}
+
+static void invalidate_rejected_access(MailSession *session, const char *error)
+{
+    if (session && session->oauth2 && auth_rejected(error)) session->oauth_access_valid_until = 0;
 }
 
 static int session_refresh_token(sqlite3 *db, MailSession *session);
@@ -944,10 +963,10 @@ static size_t draw_message_screen(const MailMessage *message, const char *body,
 static void *message_fetch_worker(void *context)
 {
     MessageFetchTask *task = context;
-    task->status = network_imap_fetch_message_full(&task->session.account,
+    task->status = network_imap_fetch_message_full_cancelable(&task->session.account,
         task->session.imap_username, task->session.secret, task->session.oauth2,
         task->mailbox, task->uid, &task->message, &task->body,
-        &task->body_length, task->error, sizeof(task->error));
+        &task->body_length, task->error, sizeof(task->error), &task->cancel_requested);
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -976,6 +995,7 @@ static int start_message_fetch(MailSession *session, unsigned long uid, const ch
     message_fetch_task.error[0] = '\0';
     message_fetch_task.status = -1;
     message_fetch_task.done = 0;
+    atomic_store(&message_fetch_task.cancel_requested, 0);
     message_fetch_task.active = 1;
     int thread_result = pthread_create(&message_fetch_task.thread, NULL,
         message_fetch_worker, &message_fetch_task);
@@ -993,6 +1013,7 @@ static void stop_message_fetch(void)
 {
     (void)pthread_mutex_lock(&message_fetch_task.mutex);
     int active = message_fetch_task.active;
+    if (active) atomic_store(&message_fetch_task.cancel_requested, 1);
     pthread_t thread = message_fetch_task.thread;
     (void)pthread_mutex_unlock(&message_fetch_task.mutex);
     if (active && pthread_join(thread, NULL) != 0) return;
@@ -1014,10 +1035,10 @@ static void stop_message_fetch(void)
 static void *attachment_download_worker(void *context)
 {
     AttachmentDownloadTask *task = context;
-    task->status = network_imap_download_attachments(&task->session.account,
+    task->status = network_imap_download_attachments_cancelable(&task->session.account,
         task->session.imap_username, task->session.secret, task->session.oauth2,
         task->mailbox, task->uid, task->directory, task->filenames, 16,
-        &task->count, task->error, sizeof(task->error));
+        &task->count, task->error, sizeof(task->error), &task->cancel_requested);
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -1047,6 +1068,7 @@ static int start_attachment_download(MailSession *session, unsigned long uid,
     attachment_download_task.error[0] = '\0';
     attachment_download_task.status = -1;
     attachment_download_task.done = 0;
+    atomic_store(&attachment_download_task.cancel_requested, 0);
     attachment_download_task.active = 1;
     int thread_result = pthread_create(&attachment_download_task.thread, NULL,
         attachment_download_worker, &attachment_download_task);
@@ -1099,6 +1121,7 @@ static void stop_attachment_download(void)
 {
     (void)pthread_mutex_lock(&attachment_download_task.mutex);
     int active = attachment_download_task.active;
+    if (active) atomic_store(&attachment_download_task.cancel_requested, 1);
     pthread_t thread = attachment_download_task.thread;
     (void)pthread_mutex_unlock(&attachment_download_task.mutex);
     if (active && pthread_join(thread, NULL) != 0) return;
@@ -1115,10 +1138,10 @@ static void stop_attachment_download(void)
 static void *eml_export_worker(void *context)
 {
     EmlExportTask *task = context;
-    task->status = network_imap_export_message_eml(&task->session.account,
+    task->status = network_imap_export_message_eml_cancelable(&task->session.account,
         task->session.imap_username, task->session.secret, task->session.oauth2,
         task->mailbox, task->uid, task->directory, task->filename,
-        sizeof(task->filename), task->error, sizeof(task->error));
+        sizeof(task->filename), task->error, sizeof(task->error), &task->cancel_requested);
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -1147,6 +1170,7 @@ static int start_eml_export(MailSession *session, unsigned long uid,
     eml_export_task.error[0] = '\0';
     eml_export_task.status = -1;
     eml_export_task.done = 0;
+    atomic_store(&eml_export_task.cancel_requested, 0);
     eml_export_task.active = 1;
     if (pthread_create(&eml_export_task.thread, NULL,
             eml_export_worker, &eml_export_task) != 0) {
@@ -1201,6 +1225,7 @@ static void stop_eml_export(void)
 {
     (void)pthread_mutex_lock(&eml_export_task.mutex);
     int active = eml_export_task.active;
+    if (active) atomic_store(&eml_export_task.cancel_requested, 1);
     pthread_t thread = eml_export_task.thread;
     (void)pthread_mutex_unlock(&eml_export_task.mutex);
     if (active && pthread_join(thread, NULL) != 0) return;
@@ -1264,6 +1289,7 @@ static void show_message(sqlite3 *db, MailSession *session, const MailMessage *m
             (void)pthread_mutex_lock(&message_fetch_task.mutex);
             if (message_fetch_task.done && pthread_join(message_fetch_task.thread, NULL) == 0) {
                 int fetch_status = message_fetch_task.status;
+                if (fetch_status != 0) invalidate_rejected_access(session, message_fetch_task.error);
                 MailMessage fetched = message_fetch_task.message;
                 loaded_body = message_fetch_task.body;
                 loaded_body_length = message_fetch_task.body_length;
@@ -1565,6 +1591,8 @@ static void finish_smtp_send(sqlite3 *db, int wait_for_completion)
     char in_reply_to[256], attachment[512], schedule_id[256], error[256];
     (void)pthread_mutex_lock(&smtp_send_task.mutex);
     status = smtp_send_task.status;
+    if (status < 0 && smtp_send_task.session.oauth2 && auth_rejected(smtp_send_task.error))
+        (void)snprintf(rejected_oauth_account, sizeof(rejected_oauth_account), "%s", smtp_send_task.session.email);
     scheduled = smtp_send_task.schedule_id[0] != '\0';
     (void)snprintf(email, sizeof(email), "%s", smtp_send_task.session.email);
     (void)snprintf(recipient, sizeof(recipient), "%s", smtp_send_task.recipient);
@@ -2211,11 +2239,79 @@ static int prompt_secret(int row, const char *label, char *secret, size_t capaci
     return used == 0 ? 1 : 0;
 }
 
+/* Modal event loop: authorization network calls stay in the worker; drawing, keyboard,
+ * resize and the Yandex code prompt stay on this thread. */
+static int run_auth_dialog(MailSession *session, const char *secret, int oauth,
+                           int refresh_only, char *access, size_t capacity,
+                           char *error, size_t error_size)
+{
+    AuthTask *task = auth_task_start(&session->account, session->imap_username,
+        secret, oauth, refresh_only);
+    if (!task) {
+        (void)snprintf(error, error_size, "Não foi possível iniciar a autenticação.");
+        return -1;
+    }
+    int cancelled = 0;
+    timeout(100);
+    for (;;) {
+        char notice[1024];
+        int needs_code = 0;
+        if (auth_task_poll(task, notice, sizeof(notice), &needs_code)) break;
+        erase();
+        int rows, cols;
+        getmaxyx(stdscr, rows, cols);
+        if (rows > 2 && cols > 4) {
+            mvaddnstr(1, 2, cancelled ? _("Cancelando autenticação…")
+                : _("Autenticando… Esc cancela"), cols - 4);
+            size_t offset = 0, length = strlen(notice);
+            for (int row = 3; row < rows - 2 && offset < length; ++row) {
+                size_t chunk = length - offset;
+                if (chunk > (size_t)(cols - 4)) chunk = (size_t)(cols - 4);
+                mvaddnstr(row, 2, notice + offset, (int)chunk);
+                offset += chunk;
+            }
+        }
+        refresh();
+        if (needs_code && !cancelled) {
+            char code[1024] = {0};
+            if (prompt_secret(rows > 4 ? rows - 2 : 0, _("Código de confirmação: "), code, sizeof(code)) == 0)
+                auth_task_code(task, code);
+            else { cancelled = 1; auth_task_cancel(task); }
+            secure_clear(code, sizeof(code));
+            timeout(100);
+        }
+        int key = getch();
+        if ((key == 27 || key == 'q') && !cancelled) {
+            cancelled = 1;
+            auth_task_cancel(task);
+        }
+        if (key == KEY_RESIZE) clear();
+    }
+    AuthResult result = {.status = -1};
+    int joined = auth_task_finish(task, &result);
+    timeout(1000);
+    clear();
+    (void)snprintf(error, error_size, "%s", result.error);
+    if (joined == 0 && result.status == 0 && strlen(result.secret) < capacity) {
+        (void)snprintf(access, capacity, "%s", result.secret);
+        if (oauth) {
+            session->oauth_access_valid_until = result.valid_until;
+            if (strcmp(session->email, rejected_oauth_account) == 0)
+                rejected_oauth_account[0] = '\0';
+        }
+    } else result.status = -1;
+    int status = cancelled ? -2 : result.status;
+    secure_clear(&result, sizeof(result));
+    return status;
+}
+
 static int authenticate_imap(MailSession *session, const char *secret)
 {
-    char error[256] = {0};
-    return network_imap_authenticate(&session->account, session->imap_username,
-                                    secret, session->oauth2, error, sizeof(error));
+    char error[256] = {0}, authenticated[4096] = {0};
+    int result = run_auth_dialog(session, secret, 0, 0, authenticated,
+        sizeof(authenticated), error, sizeof(error));
+    secure_clear(authenticated, sizeof(authenticated));
+    return result;
 }
 
 static void clear_session(MailSession *session)
@@ -2234,13 +2330,17 @@ static int session_refresh_token(sqlite3 *db, MailSession *session)
     if (!session->oauth2) return 0;
     /* O token emitido durante a entrada já serve para a primeira sincronização.
        Renovar logo em seguida podia invalidar o acesso antes de listar a caixa. */
+    if (strcmp(session->email, rejected_oauth_account) == 0) {
+        session->oauth_access_valid_until = 0;
+        rejected_oauth_account[0] = '\0';
+    }
     if (session->oauth_access_valid_until > time(NULL)) return 0;
-    if (oauth_authorize(db, &session->account, session->secret,
+    (void)db;
+    if (run_auth_dialog(session, "", 1, 1, session->secret,
                         sizeof(session->secret), error, sizeof(error)) != 0) {
         draw_notice(10, _("A autorização expirou. Entre novamente para renovar o acesso."));
         return -1;
     }
-    session->oauth_access_valid_until = time(NULL) + 50 * 60;
     return 0;
 }
 
@@ -2440,19 +2540,20 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
                 inbox_uidvalidity, inbox_messages, inbox_message_count) != 0) {
             (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Atualizada, mas não foi possível salvar a cópia local."));
             inbox_notice_until = time(NULL) + 10;
-        } else if (result.error[0] != '\0') {
-            (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Caixa atualizada parcialmente; mensagens sem resposta ficaram na cópia local."));
-            inbox_notice_until = time(NULL) + 10;
         } else if (newly_seen > 0) {
             (void)snprintf(inbox_notice, sizeof(inbox_notice), _("%zu nova(s) mensagem(ns) em %.64s"), newly_seen, inbox_mailbox);
             inbox_notice_until = time(NULL) + 12;
         }
     } else if (!discard_result && same_session) {
+        invalidate_rejected_access(session, result.error);
+        const char *reason = result.status == MAIL_SYNC_INCOMPLETE
+            ? _("Sincronização incompleta; cache anterior preservado.")
+            : sync_error_summary(result.error);
         if (!inbox_message_count) {
-            (void)snprintf(inbox_sync_error, sizeof(inbox_sync_error), "%s",
-                sync_error_summary(result.error));
+            (void)snprintf(inbox_sync_error, sizeof(inbox_sync_error), "%.*s",
+                (int)sizeof(inbox_sync_error) - 1, reason);
         }
-        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Falha ao atualizar: %.82s"), sync_error_summary(result.error));
+        (void)snprintf(inbox_notice, sizeof(inbox_notice), _("Falha ao atualizar: %.82s"), reason);
         inbox_notice_until = time(NULL) + 10;
     }
     secure_clear(&result, sizeof(result));
@@ -2486,10 +2587,11 @@ static void *inbox_action_worker(void *context)
     InboxActionTask *task = context;
     task->changed_count = 0;
     for (size_t i = 0; i < task->uid_count; ++i) {
-        if (mail_application_apply_action(&task->session.account,
+        if (atomic_load(&task->cancel_requested)) break;
+        if (mail_application_apply_action_cancelable(&task->session.account,
                 task->session.imap_username, task->session.secret, task->session.oauth2,
                 task->mailbox, task->uids[i], task->action,
-                task->error, sizeof(task->error)) == 0)
+                task->error, sizeof(task->error), &task->cancel_requested) == 0)
             task->changed_uids[task->changed_count++] = task->uids[i];
     }
     task->status = task->changed_count > 0 ? 0 : -1;
@@ -2511,6 +2613,7 @@ static void stop_inbox_action(void)
 {
     (void)pthread_mutex_lock(&inbox_action_task.mutex);
     int active = inbox_action_task.active;
+    if (active) atomic_store(&inbox_action_task.cancel_requested, 1);
     pthread_t thread = inbox_action_task.thread;
     if (active) inbox_action_task.discard_result = 1;
     (void)pthread_mutex_unlock(&inbox_action_task.mutex);
@@ -2540,6 +2643,8 @@ static void poll_inbox_action(sqlite3 *db, MailSession *session)
     }
     int discard = inbox_action_task.discard_result;
     int status = inbox_action_task.status;
+    if (session && strcasecmp(session->email, inbox_action_task.owner_email) == 0)
+        invalidate_rejected_access(session, inbox_action_task.error);
     unsigned long changed_uids[MAILCLI_INBOX_LIMIT] = {0};
     size_t changed_count = inbox_action_task.changed_count;
     if (changed_count > MAILCLI_INBOX_LIMIT) changed_count = MAILCLI_INBOX_LIMIT;
@@ -2638,6 +2743,7 @@ static int start_inbox_action(MailSession *session, const unsigned long *uids,
     inbox_action_task.error[0] = '\0';
     inbox_action_task.done = 0;
     inbox_action_task.discard_result = 0;
+    atomic_store(&inbox_action_task.cancel_requested, 0);
     inbox_action_task.active = 1;
     int thread_result = pthread_create(&inbox_action_task.thread, NULL,
         inbox_action_worker, &inbox_action_task);
@@ -2782,19 +2888,21 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session, i
         }
         draw_notice(10, _("Aguardando a autorização OAuth no navegador..."));
         refresh();
-        int oauth_result = client_secret[0]
-            ? oauth_authorize_with_client_secret(db, account, client_secret,
-                    access, sizeof(access), error, sizeof(error))
-            : oauth_authorize(db, account, access, sizeof(access), error, sizeof(error));
-        if (oauth_result != 0 && account->provider != MAIL_PROVIDER_OUTLOOK && client_secret[0] == '\0' &&
+        int oauth_result = run_auth_dialog(session, client_secret, 1, 0,
+            access, sizeof(access), error, sizeof(error));
+        if (oauth_result != -2 && oauth_result != 0 && account->provider != MAIL_PROVIDER_OUTLOOK && client_secret[0] == '\0' &&
             !oauth_has_client_secret(session->email) && oauth_secret_may_be_required(error)) {
             int secret_result = prompt_secret(8, _("O provedor pode exigir o segredo do aplicativo OAuth: "),
                                               client_secret, sizeof(client_secret));
             if (secret_result == 0) {
                 error[0] = '\0';
-                oauth_result = oauth_authorize_with_client_secret(db, account, client_secret,
+                oauth_result = run_auth_dialog(session, client_secret, 1, 0,
                     access, sizeof(access), error, sizeof(error));
             }
+        }
+        if (oauth_result == -2) {
+            secure_clear(access, sizeof(access)); secure_clear(client_secret, sizeof(client_secret));
+            clear_session(session); return -1;
         }
         if (oauth_result != 0) {
             secure_clear(password, sizeof(password));
@@ -2808,9 +2916,7 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session, i
                 _("O cofre não guardou uma credencial; a sessão vale até sair. %s"), error);
         session->oauth2 = 1;
         (void)snprintf(session->secret, sizeof(session->secret), "%s", access);
-        session->oauth_access_valid_until = time(NULL) + 50 * 60;
-        /* A primeira sincronização também valida o token IMAP; não abrir uma
-           conexão extra só para autenticar antes de buscar a caixa. */
+        /* The authentication worker already validated IMAP before publishing the token. */
         (void)oauth_login_mode_store(session->email, "oauth");
         for (size_t i = 0; i < registered_account_count; ++i)
             if (strcasecmp(registered_accounts[i], session->email) == 0)
@@ -2818,7 +2924,9 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session, i
     } else {
         if (saved_password == 0 && password[0] != '\0') {
             (void)snprintf(session->secret, sizeof(session->secret), "%s", password);
-            if (authenticate_imap(session, session->secret) != 0) {
+            int auth_status = authenticate_imap(session, session->secret);
+            if (auth_status == -2) { secure_clear(password, sizeof(password)); clear_session(session); return -1; }
+            if (auth_status != 0) {
                 volatile char *p = (volatile char *)password;
                 for (size_t i = 0; i < sizeof(password); ++i) p[i] = '\0';
                 session->secret[0] = '\0';
@@ -2831,7 +2939,9 @@ static int start_session(sqlite3 *db, const char *email, MailSession *session, i
                 draw_notice(10, _("Entrada cancelada.")); refresh(); (void)getch(); return -1;
             }
             (void)snprintf(session->secret, sizeof(session->secret), "%s", password);
-            if (authenticate_imap(session, session->secret) != 0) {
+            int auth_status = authenticate_imap(session, session->secret);
+            if (auth_status == -2) { secure_clear(password, sizeof(password)); clear_session(session); return -1; }
+            if (auth_status != 0) {
                 secure_clear(password, sizeof(password));
                 secure_clear(access, sizeof(access));
                 secure_clear(client_secret, sizeof(client_secret));
@@ -3051,6 +3161,7 @@ static void poll_mailbox_list(sqlite3 *db, MailSession *session)
     (void)pthread_mutex_unlock(&mailbox_list_task.mutex);
     if (discard || session == NULL || !session->active ||
         strcasecmp(session->email, owner_email) != 0) goto done;
+    if (status != 0) invalidate_rejected_access(session, error);
     if (status == 0 && count > 0) show_mailbox_choices(db, session, mailboxes, count);
     else {
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
@@ -3146,10 +3257,10 @@ static void select_mailbox(sqlite3 *db, MailSession *session, const char *mailbo
 static void *inbox_search_worker(void *context)
 {
     InboxSearchTask *task = context;
-    task->status = network_imap_search_mailbox(&task->session.account,
+    task->status = network_imap_search_mailbox_cancelable(&task->session.account,
         task->session.imap_username, task->session.secret, task->session.oauth2,
         task->mailbox, task->query, task->messages, MAILCLI_INBOX_LIMIT,
-        &task->count, task->error, sizeof(task->error));
+        &task->count, task->error, sizeof(task->error), &task->cancel_requested);
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;
     (void)pthread_mutex_unlock(&task->mutex);
@@ -3200,6 +3311,7 @@ static void poll_inbox_search(MailSession *session)
 
     if (discard || !same_session) return;
     if (status != 0 || count > MAILCLI_INBOX_LIMIT) {
+        invalidate_rejected_access(session, error);
         (void)snprintf(inbox_notice, sizeof(inbox_notice), "%.127s",
             error[0] ? error : _("A busca remota não foi concluída."));
         inbox_notice_until = time(NULL) + 8;
@@ -3221,6 +3333,7 @@ static void stop_inbox_search(void)
 {
     (void)pthread_mutex_lock(&inbox_search_task.mutex);
     int active = inbox_search_task.active;
+    if (active) atomic_store(&inbox_search_task.cancel_requested, 1);
     pthread_t thread = inbox_search_task.thread;
     if (active) inbox_search_task.discard_result = 1;
     (void)pthread_mutex_unlock(&inbox_search_task.mutex);
@@ -3271,6 +3384,7 @@ static void search_remote_mailbox(sqlite3 *db, MailSession *session)
     inbox_search_task.error[0] = '\0';
     inbox_search_task.done = 0;
     inbox_search_task.discard_result = 0;
+    atomic_store(&inbox_search_task.cancel_requested, 0);
     inbox_search_task.active = 1;
     int thread_result = pthread_create(&inbox_search_task.thread, NULL,
         inbox_search_worker, &inbox_search_task);
