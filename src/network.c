@@ -33,6 +33,144 @@ int network_initialize(void)
     return curl_init_status == CURLE_OK;
 }
 
+static int append_mailbox_output(char *output, size_t capacity, size_t *used,
+                                 const char *bytes, size_t length)
+{
+    if (length >= capacity - *used) return -1;
+    memcpy(output + *used, bytes, length);
+    *used += length;
+    output[*used] = '\0';
+    return 0;
+}
+
+int network_imap_mailbox_encode_utf7(const char *utf8, char *output, size_t capacity)
+{
+    GByteArray *run;
+    size_t used = 0, input_length;
+    const char *cursor;
+    if (output == NULL || capacity == 0) return -1;
+    output[0] = '\0';
+    if (utf8 == NULL || (input_length = strlen(utf8)) > 1024 ||
+        !g_utf8_validate(utf8, (gssize)input_length, NULL)) return -1;
+    run = g_byte_array_new();
+    if (run == NULL) return -1;
+    cursor = utf8;
+    while (*cursor) {
+        gunichar character = g_utf8_get_char(cursor);
+        if (character >= 0x20 && character <= 0x7e) {
+            if (run->len != 0) {
+                gchar *base64 = g_base64_encode(run->data, run->len);
+                size_t encoded_length = base64 ? strlen(base64) : 0;
+                while (encoded_length && base64[encoded_length - 1] == '=') --encoded_length;
+                for (size_t i = 0; i < encoded_length; ++i)
+                    if (base64[i] == '/') base64[i] = ',';
+                if (base64 == NULL || append_mailbox_output(output, capacity, &used, "&", 1) != 0 ||
+                    append_mailbox_output(output, capacity, &used, base64, encoded_length) != 0 ||
+                    append_mailbox_output(output, capacity, &used, "-", 1) != 0) {
+                    g_free(base64); g_byte_array_unref(run); output[0] = '\0'; return -1;
+                }
+                g_free(base64);
+                g_byte_array_set_size(run, 0);
+            }
+            if (character == '&') {
+                if (append_mailbox_output(output, capacity, &used, "&-", 2) != 0) {
+                    g_byte_array_unref(run); output[0] = '\0'; return -1;
+                }
+            } else {
+                char ascii = (char)character;
+                if (append_mailbox_output(output, capacity, &used, &ascii, 1) != 0) {
+                    g_byte_array_unref(run); output[0] = '\0'; return -1;
+                }
+            }
+        } else {
+            char encoded_utf8[8];
+            gint byte_count = g_unichar_to_utf8(character, encoded_utf8);
+            glong units = 0;
+            gunichar2 *utf16 = g_utf8_to_utf16(encoded_utf8, byte_count, NULL, &units, NULL);
+            if (units <= 0 || utf16 == NULL) { g_free(utf16); g_byte_array_unref(run); output[0] = '\0'; return -1; }
+            for (glong i = 0; i < units; ++i) {
+                guint8 octets[2] = {(guint8)(utf16[i] >> 8), (guint8)(utf16[i] & 0xff)};
+                g_byte_array_append(run, octets, sizeof(octets));
+            }
+            g_free(utf16);
+        }
+        cursor = g_utf8_next_char(cursor);
+    }
+    if (run->len != 0) {
+        gchar *base64 = g_base64_encode(run->data, run->len);
+        size_t encoded_length = base64 ? strlen(base64) : 0;
+        while (encoded_length && base64[encoded_length - 1] == '=') --encoded_length;
+        for (size_t i = 0; i < encoded_length; ++i)
+            if (base64[i] == '/') base64[i] = ',';
+        if (base64 == NULL || append_mailbox_output(output, capacity, &used, "&", 1) != 0 ||
+            append_mailbox_output(output, capacity, &used, base64, encoded_length) != 0 ||
+            append_mailbox_output(output, capacity, &used, "-", 1) != 0) {
+            g_free(base64); g_byte_array_unref(run); output[0] = '\0'; return -1;
+        }
+        g_free(base64);
+    }
+    g_byte_array_unref(run);
+    return 0;
+}
+
+int network_imap_mailbox_decode_utf7(const char *modified_utf7, char *output, size_t capacity)
+{
+    size_t used = 0;
+    if (output == NULL || capacity == 0) return -1;
+    output[0] = '\0';
+    if (modified_utf7 == NULL || strlen(modified_utf7) > 1024) return -1;
+    for (size_t i = 0; modified_utf7[i] != '\0';) {
+        if (modified_utf7[i] == '&') {
+            size_t end = i + 1;
+            while (modified_utf7[end] != '\0' && modified_utf7[end] != '-') ++end;
+            if (modified_utf7[end] != '-') { output[0] = '\0'; return -1; }
+            if (end == i + 1) {
+                if (append_mailbox_output(output, capacity, &used, "&", 1) != 0) { output[0] = '\0'; return -1; }
+            } else {
+                size_t encoded_length = end - i - 1;
+                gchar *base64 = g_strndup(modified_utf7 + i + 1, encoded_length);
+                if (base64 == NULL) { output[0] = '\0'; return -1; }
+                for (size_t j = 0; j < encoded_length; ++j) {
+                    if (base64[j] == ',') base64[j] = '/';
+                    else if (!(g_ascii_isalnum(base64[j]) || base64[j] == '+' || base64[j] == '/')) {
+                        g_free(base64); output[0] = '\0'; return -1;
+                    }
+                }
+                size_t padded_length = encoded_length + ((4 - encoded_length % 4) % 4);
+                gchar *padded = g_malloc(padded_length + 1);
+                if (padded == NULL) { g_free(base64); output[0] = '\0'; return -1; }
+                memcpy(padded, base64, encoded_length);
+                for (size_t j = encoded_length; j < padded_length; ++j) padded[j] = '=';
+                padded[padded_length] = '\0';
+                gsize decoded_length = 0;
+                guchar *decoded = g_base64_decode(padded, &decoded_length);
+                GError *conversion_error = NULL;
+                gsize bytes_read = 0, bytes_written = 0;
+                gchar *utf8 = decoded && decoded_length % 2 == 0
+                    ? g_convert((const gchar *)decoded, (gssize)decoded_length,
+                        "UTF-8", "UTF-16BE", &bytes_read, &bytes_written, &conversion_error)
+                    : NULL;
+                int valid = utf8 != NULL && bytes_read == decoded_length &&
+                    memchr(utf8, '\0', bytes_written) == NULL;
+                if (valid) valid = append_mailbox_output(output, capacity, &used, utf8, bytes_written) == 0;
+                if (conversion_error) g_error_free(conversion_error);
+                g_free(utf8); g_free(decoded); g_free(padded); g_free(base64);
+                if (!valid) { output[0] = '\0'; return -1; }
+            }
+            i = end + 1;
+        } else {
+            unsigned char c = (unsigned char)modified_utf7[i];
+            if (c < 0x20 || c > 0x7e) { output[0] = '\0'; return -1; }
+            output[used] = (char)c;
+            ++used;
+            if (used >= capacity) { output[0] = '\0'; return -1; }
+            output[used] = '\0';
+            ++i;
+        }
+    }
+    return 0;
+}
+
 int valid_host(const char *host)
 {
     return provider_valid_host(host);
@@ -294,7 +432,12 @@ int configure_mail_transfer(CURL *curl, const Account *account,
         if (error && error_size) (void)snprintf(error, error_size, "Pasta IMAP inválida.");
         return -1;
     }
-    char *escaped_mailbox = curl_easy_escape(curl, mailbox, 0);
+    char encoded_mailbox[3072];
+    if (network_imap_mailbox_encode_utf7(mailbox, encoded_mailbox, sizeof(encoded_mailbox)) != 0) {
+        if (error && error_size) (void)snprintf(error, error_size, "Nome de pasta IMAP inválido.");
+        return -1;
+    }
+    char *escaped_mailbox = curl_easy_escape(curl, encoded_mailbox, 0);
     if (escaped_mailbox == NULL) return -1;
     int n = snprintf(url, url_capacity, "%s://%s:%d/%s", scheme,
                      account->imap_host, account->imap_port, escaped_mailbox);

@@ -2,7 +2,7 @@
 
 ## Compilar e iniciar
 
-Dependências: compilador C17, GNU Make, pkg-config, ncursesw, SQLite3, libcurl, json-c, OpenSSL e libsecret.
+Dependências: compilador C17, GNU Make, pkg-config, ncursesw, SQLCipher, libcurl, json-c, OpenSSL e libsecret.
 
 ```sh
 make
@@ -93,7 +93,7 @@ Yahoo/AOL exige aprovação de acesso do desenvolvedor; Zoho requer Self-Client 
 
 ## Segurança e limites desta etapa
 
-O banco e o cache local ficam em `$XDG_DATA_HOME/mailcli/mailcli.sqlite3` ou `~/.local/share/mailcli/mailcli.sqlite3`, com permissões privadas. Senhas, segredos OAuth e tokens de renovação ficam no cofre criptografado do sistema, fora do banco; se o cofre não estiver disponível, a senha é usada apenas durante a sessão atual. Cada pasta mantém localmente até 300 mensagens recentes, com o corpo em cache limitado a 4 KiB por mensagem. No Gmail, o mailcli consulta cada uma das seis categorias e baixa até 50 mensagens por categoria; nos demais provedores, classifica até 300 mensagens recentes e exibe no máximo 50 de cada categoria. A busca local examina o conteúdo baixado; a busca remota por `G` consulta o texto da pasta atual e traz até 300 cabeçalhos. Ao abrir um corpo que atingiu o limite do cache, o MailCLI o busca novamente e permite rolar até o limite de transferência de 2 MiB da resposta IMAP. A transferência de anexos recebidos e enviados limita cada arquivo a 10 MiB.
+O banco e o cache local ficam em `$XDG_DATA_HOME/mailcli/mailcli.sqlite3` ou `~/.local/share/mailcli/mailcli.sqlite3`, criptografados por SQLCipher e com permissões privadas. Senhas, segredos OAuth, tokens de renovação e a chave aleatória do banco ficam no cofre do sistema, fora do banco; se o cofre não estiver disponível, a abertura falha sem gravar em claro. A perda da chave impede recuperar o cache; veja [segurança e retenção](CACHE_SECURITY.md). Cada pasta mantém localmente até 300 mensagens recentes, com o corpo em cache limitado a 4 KiB por mensagem. No Gmail, o mailcli consulta cada uma das seis categorias e baixa até 50 mensagens por categoria; nos demais provedores, classifica até 300 mensagens recentes e exibe no máximo 50 de cada categoria. A busca local examina o conteúdo baixado; a busca remota por `G` consulta o texto da pasta atual e traz até 300 cabeçalhos. Ao abrir um corpo que atingiu o limite do cache, o MailCLI o busca novamente e permite rolar até o limite de transferência de 2 MiB da resposta IMAP. A transferência de anexos recebidos e enviados limita cada arquivo a 10 MiB.
 
 `make test` roda testes locais de armazenamento, migração, provedores e validação de parâmetros; não acessa contas reais.
 

@@ -21,7 +21,7 @@ def version():
 def source_files():
     files = [Path(name) for name in (
         "Makefile", "LICENSE", "CHANGELOG.md", "README.md", "README.pt-BR.md",
-        "README.es.md", ".gitignore")]
+        "README.es.md", ".gitignore", "packaging/arch/PKGBUILD")]
     # Never sweep the working directory: runtime databases, credentials, .git,
     # build products and unrecognized files do not belong in a source release.
     manifest = {

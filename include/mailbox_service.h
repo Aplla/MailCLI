@@ -11,7 +11,7 @@ typedef struct {
 
 typedef struct {
     size_t count;
-    unsigned long uidvalidity, uidnext;
+    unsigned long uidvalidity, uidnext, highestmodseq;
     int status;
     char error[256];
 } MailSnapshot;

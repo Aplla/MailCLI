@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.0
+
+- Add local FTS5 search over cached sender, subject, date, and available body text; expose typed JSON arrays for account, contact, folder, inbox, and search results.
+- Encrypt the SQLite cache, FTS5 index, WAL, and journals with SQLCipher; keep a random per-database key in Secret Service and migrate plaintext databases through an atomic encrypted export.
+- Discover the Sent mailbox through IMAP SPECIAL-USE with standard LIST fallback, including modified UTF-7 mailbox names.
+- Add Arch PKGBUILD metadata and a local Debian package target; release CI builds the Debian artifact while signing and publication remain a separate release operation.
+- Persist HIGHESTMODSEQ and use CONDSTORE CHANGEDSINCE for existing message flags when advertised; fall back to full flag fetch when unsupported or rejected. QRESYNC/VANISHED remains unsupported.
+- Validate cache encryption/migration, FTS, CONDSTORE fallback, sent-folder discovery, typed JSON, package manifests, and source distribution with local tests.
+
 ## 2.2.0
 
 - Extract mailbox synchronization, search, read and cache operations into a shared service used by CLI and TUI; extract encrypted backup processing into a UI-independent service.

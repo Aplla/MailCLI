@@ -20,6 +20,7 @@ void test_network_mime_boundary_must_start_a_line(void);
 void test_network_mime_large_body(void);
 void test_network_mime_imap_wrapper(void);
 void test_network_imap_fetch_flags_parser(void);
+void test_network_imap_mailbox_utf7(void);
 void test_network_apply_remote_flags(void);
 void test_network_sync_cancel_before_connect(void);
 void test_network_smtp_cancel_before_connect(void);
@@ -48,6 +49,7 @@ static void test_v2_schema_migration(void)
     assert(storage_account_count(db, &count) == 0 && count == 0);
     sqlite3_close(db);
     unlink(path);
+    { char lock_path[sizeof(path) + 8]; (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path); unlink(lock_path); }
     {
         char sidecar[sizeof(path) + 8];
         (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
@@ -72,6 +74,7 @@ static void test_v3_oauth_migration(void)
     assert(storage_open(&db, path) == 0);
     assert(storage_account_count(db, &count) == 0 && count == 0);
     sqlite3_close(db); unlink(path);
+    { char lock_path[sizeof(path) + 8]; (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path); unlink(lock_path); }
     { char sidecar[sizeof(path) + 8];
       (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path); unlink(sidecar);
       (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path); unlink(sidecar); }
@@ -88,6 +91,7 @@ int main(void)
     Account loaded = {0};
     char email_buffer[256], imap_buffer[256], smtp_buffer[256], ca_buffer[512];
     MailMessage input_messages[2] = {{0}}, output_messages[4] = {{0}};
+    MailMessage search_messages[4] = {{0}};
     char cached_mailboxes[8][256] = {{0}};
     size_t cached_mailbox_count = 0;
     size_t output_count = 0, contact_count = 0;
@@ -110,6 +114,7 @@ int main(void)
     test_network_mime_large_body();
     test_network_mime_imap_wrapper();
     test_network_imap_fetch_flags_parser();
+    test_network_imap_mailbox_utf7();
     test_network_apply_remote_flags();
     test_network_sync_cancel_before_connect();
     test_network_smtp_cancel_before_connect();
@@ -123,6 +128,13 @@ int main(void)
     assert(fd >= 0);
     close(fd);
     assert(storage_open(&db, path) == 0);
+    {
+        FILE *database_file = fopen(path, "rb");
+        char header[16] = {0};
+        assert(database_file != NULL && fread(header, 1, sizeof(header), database_file) == sizeof(header));
+        fclose(database_file);
+        assert(memcmp(header, "SQLite format 3", 15) != 0);
+    }
     assert(storage_account_count(db, &count) == 0 && count == 0);
     assert(storage_account_add(db, &account) == 0);
     assert(storage_account_set_ca_file(db, account.email, path) == 0);
@@ -141,6 +153,21 @@ int main(void)
     (void)snprintf(input_messages[1].subject, sizeof(input_messages[1].subject), "Outra mensagem");
     assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 111,
         input_messages, 2) == 0);
+    assert(storage_messages_search_local(db, account.email, "INBOX", "Mensagem de teste",
+        search_messages, 4, &output_count) == 0);
+    assert(output_count == 1 && search_messages[0].uid == 23);
+    assert(storage_messages_search_local(db, account.email, "INBOX", "local",
+        search_messages, 4, &output_count) == 0);
+    assert(output_count == 2 &&
+        (search_messages[0].uid == 23 || search_messages[1].uid == 23));
+    assert(storage_messages_search_local(db, account.email, "Arquivo", "Mensagem de teste",
+        search_messages, 4, &output_count) == 0 && output_count == 0);
+    assert(storage_messages_search_local(db, "outra@example.org", "INBOX", "Mensagem",
+        search_messages, 4, &output_count) == 0 && output_count == 0);
+    assert(storage_messages_search_local(db, account.email, "INBOX", "\" OR *",
+        search_messages, 4, &output_count) == 0);
+    assert(storage_messages_search_local(db, account.email, "INBOX", "",
+        search_messages, 4, &output_count) != 0 && output_count == 0);
     MailMessage rollback_messages[2] = {input_messages[0], input_messages[1]};
     rollback_messages[0].uid = 31;
     rollback_messages[1].uid = 32;
@@ -168,6 +195,15 @@ int main(void)
     assert(output_messages[0].uid == 23 && output_messages[0].is_read && output_messages[0].is_starred);
     assert(output_messages[0].category == MAIL_CATEGORY_UPDATES);
     assert(strcmp(output_messages[0].message_id, "<m23@example.net>") == 0);
+    rollback_messages[0].uid = 31;
+    (void)snprintf(rollback_messages[0].subject, sizeof(rollback_messages[0].subject),
+        "Updated cache entry");
+    (void)snprintf(rollback_messages[0].body, sizeof(rollback_messages[0].body),
+        "replacement indexed body");
+    assert(storage_messages_save_recent_mailbox(db, account.email, "INBOX", 111,
+        rollback_messages, 1) == 0);
+    assert(storage_messages_search_local(db, account.email, "INBOX", "Mensagem de teste",
+        search_messages, 4, &output_count) == 0 && output_count == 0);
     assert(storage_messages_load_recent_mailbox(db, account.email, "Arquivo",
         output_messages, 4, &output_count, &uidvalidity) == 0);
     assert(uidvalidity == 222 && output_count == 1 && output_messages[0].uid == 52);
@@ -218,6 +254,7 @@ int main(void)
     assert(storage_account_count(db, &count) == 0 && count == 0);
     sqlite3_close(db);
     unlink(path);
+    { char lock_path[sizeof(path) + 8]; (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path); unlink(lock_path); }
     {
         char sidecar[sizeof(path) + 8];
         (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path);

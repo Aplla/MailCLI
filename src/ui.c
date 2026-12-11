@@ -2169,9 +2169,13 @@ static void update_inbox(sqlite3 *db, MailSession *session)
     /* Snapshot checkpoint on the DB-owning thread, never from the worker. */
     MailSnapshot stored = {0};
     if (mail_mailbox_load(db, session->email, inbox_mailbox, inbox_sync_task.cached_messages,
-            MAILCLI_INBOX_LIMIT, &stored) == 0 && stored.uidvalidity == inbox_uidvalidity)
+            MAILCLI_INBOX_LIMIT, &stored) == 0 && stored.uidvalidity == inbox_uidvalidity) {
         inbox_sync_task.cached_uidnext = stored.uidnext;
-    else inbox_sync_task.cached_uidnext = 0;
+        inbox_sync_task.cached_highestmodseq = stored.highestmodseq;
+    } else {
+        inbox_sync_task.cached_uidnext = 0;
+        inbox_sync_task.cached_highestmodseq = 0;
+    }
     memcpy(inbox_sync_task.cached_messages, inbox_messages, sizeof(inbox_messages));
     memset(&inbox_sync_task.result, 0, sizeof(inbox_sync_task.result));
     inbox_sync_task.done = 0;
@@ -2291,7 +2295,8 @@ static void poll_inbox_sync(sqlite3 *db, MailSession *session)
         rebuild_inbox_view();
         if (mail_mailbox_publish(db, session->email, inbox_mailbox, inbox_messages,
                 &(MailSnapshot){.status = result.status, .count = result.count,
-                    .uidvalidity = result.uidvalidity, .uidnext = result.uidnext}) != 0) {
+                    .uidvalidity = result.uidvalidity, .uidnext = result.uidnext,
+                    .highestmodseq = result.highestmodseq}) != 0) {
             (void)snprintf(inbox_notice, sizeof(inbox_notice), "%s", _("Atualizada, mas não foi possível salvar a cópia local."));
             inbox_notice_until = time(NULL) + 10;
         } else if (newly_seen > 0) {

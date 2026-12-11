@@ -57,13 +57,13 @@ MailCLI/
 
 ### Requisitos
 
-Linux, un compilador C17 (GCC o Clang), GNU Make y `pkg-config`. Las dependencias de desarrollo son ncursesw, SQLite3, libcurl, json-c, OpenSSL y libsecret (Secret Service).
+Linux, un compilador C17 (GCC o Clang), GNU Make y `pkg-config`. Las dependencias de desarrollo son ncursesw, SQLCipher, libcurl, json-c, OpenSSL y libsecret (Secret Service).
 
 En Debian y Ubuntu, instala las dependencias y compila:
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential pkg-config libncurses-dev libsqlite3-dev \
+sudo apt install -y build-essential pkg-config libncurses-dev libsqlcipher-dev \
   libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
 
 git clone https://github.com/Aplla/MailCLI.git
@@ -131,7 +131,7 @@ La TUI también permite navegar con el ratón. La sincronización en segundo pla
 
 - Las conexiones IMAP, SMTP y OAuth usan TLS con validación de certificados.
 - Las contraseñas, los secretos OAuth y los tokens de renovación se guardan en el almacén de credenciales del sistema cuando Secret Service está disponible. Sin ese almacén, las credenciales OAuth no se guardan en texto plano.
-- La base de datos y la caché de mensajes se guardan en `~/.local/share/mailcli/` (o en `$XDG_DATA_HOME/mailcli/`) con permisos privados. **El contenido de la caché local no está cifrado en reposo**; protege tu cuenta de usuario y el almacenamiento del equipo.
+- La base de datos y la caché de mensajes se guardan en `~/.local/share/mailcli/` (o en `$XDG_DATA_HOME/mailcli/`) con permisos privados y cifrado SQLCipher; la clave aleatoria se guarda en Secret Service. Sin acceso al almacén, la base no se abre en texto claro. El cifrado no protege los datos mientras MailCLI está en ejecución; perder la clave impide recuperar la caché. Consulta [seguridad y retención](docs/CACHE_SECURITY.md).
 - `mailcli config export` crea una copia de seguridad cifrada con AES-256-GCM y protegida por una contraseña propia. Guárdala bien: es necesaria para importar la copia.
 - No compartas la base de datos local, las copias de seguridad, las contraseñas ni los tokens. MailCLI no envía credenciales a este repositorio.
 

@@ -57,13 +57,13 @@ MailCLI/
 
 ### Requisitos
 
-Linux, compilador C17 (GCC ou Clang), GNU Make e `pkg-config`. As dependências de desenvolvimento são ncursesw, SQLite3, libcurl, json-c, OpenSSL e libsecret (Secret Service).
+Linux, compilador C17 (GCC ou Clang), GNU Make e `pkg-config`. As dependências de desenvolvimento são ncursesw, SQLCipher, libcurl, json-c, OpenSSL e libsecret (Secret Service).
 
 Em Debian e Ubuntu, instale as dependências e compile assim:
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential pkg-config libncurses-dev libsqlite3-dev \
+sudo apt install -y build-essential pkg-config libncurses-dev libsqlcipher-dev \
   libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
 
 git clone https://github.com/Aplla/MailCLI.git
@@ -131,7 +131,7 @@ A TUI também oferece navegação por mouse. A sincronização busca cabeçalhos
 
 - As conexões IMAP, SMTP e OAuth usam TLS com validação de certificado.
 - Senhas, segredos OAuth e tokens de renovação são guardados no cofre de credenciais do sistema quando o Secret Service está disponível. Sem o cofre, credenciais OAuth não são persistidas em texto puro.
-- O banco e o cache de mensagens ficam em `~/.local/share/mailcli/` (ou em `$XDG_DATA_HOME/mailcli/`) com permissões privadas. **O conteúdo do cache local não é cifrado em repouso**; proteja a conta de usuário e o disco do computador.
+- O banco e o cache de mensagens ficam em `~/.local/share/mailcli/` (ou em `$XDG_DATA_HOME/mailcli/`) com permissões privadas e criptografia SQLCipher; a chave aleatória fica no Secret Service. Sem acesso ao cofre, o banco não é aberto em texto puro. A criptografia não protege os dados enquanto o MailCLI está em execução; perder a chave impede recuperar o cache. Consulte [segurança e retenção](docs/CACHE_SECURITY.md).
 - `mailcli config export` cria um backup cifrado com AES-256-GCM e senha própria. Guarde essa senha com segurança: ela é necessária para importar o backup.
 - Não compartilhe o banco local, arquivos de backup, senhas ou tokens. O MailCLI não envia credenciais para este repositório.
 

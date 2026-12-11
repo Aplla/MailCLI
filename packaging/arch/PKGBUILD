@@ -1,0 +1,23 @@
+pkgname=mailcli
+pkgver=2.3.0
+pkgrel=1
+pkgdesc='Terminal email client for Linux'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Aplla/MailCLI'
+license=('GPL-3.0-or-later')
+depends=('curl' 'glib2' 'ncurses' 'sqlcipher' 'json-c' 'openssl' 'libsecret')
+makedepends=('gcc' 'make' 'pkgconf')
+# Release tags are published as v<version>; the VCS source is pinned to that tag.
+source=("git+${url}.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/MailCLI"
+    make
+}
+
+package() {
+    cd "${srcdir}/MailCLI"
+    make DESTDIR="${pkgdir}" PREFIX=/usr BINDIR=/usr/bin \
+        MANDIR=/usr/share/man DOCDIR=/usr/share/doc/mailcli install
+}

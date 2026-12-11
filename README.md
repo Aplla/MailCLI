@@ -57,13 +57,13 @@ MailCLI/
 
 ### Requirements
 
-Linux, a C17 compiler (GCC or Clang), GNU Make, and `pkg-config`. Development dependencies are ncursesw, SQLite3, libcurl, json-c, OpenSSL, and libsecret (Secret Service).
+Linux, a C17 compiler (GCC or Clang), GNU Make, and `pkg-config`. Development dependencies are ncursesw, SQLCipher, libcurl, json-c, OpenSSL, and libsecret (Secret Service).
 
 On Debian and Ubuntu, install the dependencies and build:
 
 ```sh
 sudo apt update
-sudo apt install -y build-essential pkg-config libncurses-dev libsqlite3-dev \
+sudo apt install -y build-essential pkg-config libncurses-dev libsqlcipher-dev \
   libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
 
 git clone https://github.com/Aplla/MailCLI.git
@@ -131,7 +131,8 @@ The TUI also supports mouse navigation. Background synchronization fetches messa
 
 - IMAP, SMTP, and OAuth connections use TLS with certificate validation.
 - Passwords, OAuth secrets, and refresh tokens are stored in the system credential vault when Secret Service is available. Without the vault, OAuth credentials are not persisted in plaintext.
-- The database and message cache are stored in `~/.local/share/mailcli/` (or `$XDG_DATA_HOME/mailcli/`) with private permissions. **The local cache contents are not encrypted at rest**; protect your user account and computer storage.
+- The local SQLite cache is encrypted with SQLCipher; its random database key is stored in Secret Service. If the key vault is unavailable, the database does not fall back to plaintext. See [cache security](docs/CACHE_SECURITY.md).
+- The database and message cache are stored in `~/.local/share/mailcli/` (or `$XDG_DATA_HOME/mailcli/`) with private permissions. Encryption does not protect data while MailCLI is running or recover a cache if its Secret Service key is lost.
 - `mailcli config export` creates an AES-256-GCM encrypted backup protected by its own password. Keep that password safe; it is required to import the backup.
 - Do not share the local database, backup files, passwords, or tokens. MailCLI does not send credentials to this repository.
 

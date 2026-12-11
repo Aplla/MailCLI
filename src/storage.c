@@ -1,15 +1,22 @@
 #define _POSIX_C_SOURCE 200809L
+#define SQLITE_HAS_CODEC
 #include "storage.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+#include <openssl/evp.h>
+#include <libsecret/secret.h>
 
 static const char schema[] =
     "CREATE TABLE IF NOT EXISTS accounts ("
@@ -46,6 +53,210 @@ static int exec_sql(sqlite3 *db, const char *sql)
 
 static int copy_column(sqlite3_stmt *statement, int column, char *output, size_t capacity);
 
+#ifndef MAILCLI_TESTING
+static const SecretSchema cache_key_schema = {
+    .name = "org.termail.mailcli.cache",
+    .flags = SECRET_SCHEMA_NONE,
+    .attributes = {
+        { "database", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        { NULL, 0 }
+    },
+    .reserved = 0, .reserved1 = NULL, .reserved2 = NULL, .reserved3 = NULL,
+    .reserved4 = NULL, .reserved5 = NULL, .reserved6 = NULL, .reserved7 = NULL
+};
+#endif
+
+static int read_database_header(const char *path, struct stat *info,
+                                int *exists, int *plaintext)
+{
+    static const unsigned char sqlite_header[] = "SQLite format 3\0";
+    unsigned char header[sizeof(sqlite_header) - 1];
+    struct stat local_info;
+    int fd;
+    ssize_t count;
+    if (lstat(path, &local_info) == 0) {
+        if (!S_ISREG(local_info.st_mode)) return -1;
+        *exists = 1;
+        if (info != NULL) *info = local_info;
+    } else if (errno == ENOENT) {
+        *exists = 0;
+        *plaintext = 0;
+        return 0;
+    } else return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    count = read(fd, header, sizeof(header));
+    close(fd);
+    if (count < 0) return -1;
+    *plaintext = count == 0 ||
+        ((size_t)count == sizeof(header) && memcmp(header, sqlite_header, sizeof(header)) == 0);
+    return 0;
+}
+
+#ifndef MAILCLI_TESTING
+static int cache_key_attribute(const char *path, char output[65])
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_length = 0;
+    static const char hex[] = "0123456789abcdef";
+    if (EVP_Digest(path, strlen(path), digest, &digest_length, EVP_sha256(), NULL) != 1 ||
+        digest_length != 32) return -1;
+    for (size_t i = 0; i < digest_length; ++i) {
+        output[i * 2] = hex[digest[i] >> 4];
+        output[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    output[64] = '\0';
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return 0;
+}
+#endif
+
+/* Returns 0 when found, 1 when absent, and -1 when the secret service fails. */
+#ifdef MAILCLI_TESTING
+static const char test_cache_key[] =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+#endif
+static int cache_key_load(const char *path, char key[65])
+{
+#ifdef MAILCLI_TESTING
+    (void)path;
+    memcpy(key, test_cache_key, sizeof(test_cache_key));
+    return 0;
+#else
+    char attribute[65];
+    GError *error = NULL;
+    char *stored;
+    if (cache_key_attribute(path, attribute) != 0) return -1;
+    stored = secret_password_lookup_sync(&cache_key_schema, NULL, &error,
+        "database", attribute, NULL);
+    if (error != NULL) {
+        if (stored != NULL) secret_password_free(stored);
+        g_error_free(error);
+        return -1;
+    }
+    if (stored == NULL) return 1;
+    if (strlen(stored) != 64) {
+        secret_password_free(stored);
+        return -1;
+    }
+    memcpy(key, stored, 65);
+    secret_password_free(stored);
+    return 0;
+#endif
+}
+
+static int cache_key_create(const char *path, char key[65])
+{
+#ifdef MAILCLI_TESTING
+    (void)path;
+    memcpy(key, test_cache_key, sizeof(test_cache_key));
+    return 0;
+#else
+    static const char hex[] = "0123456789abcdef";
+    unsigned char random_key[32];
+    char attribute[65];
+    GError *error = NULL;
+    int result = -1;
+    if (cache_key_attribute(path, attribute) != 0 || RAND_bytes(random_key, sizeof(random_key)) != 1)
+        return -1;
+    for (size_t i = 0; i < sizeof(random_key); ++i) {
+        key[i * 2] = hex[random_key[i] >> 4];
+        key[i * 2 + 1] = hex[random_key[i] & 0x0f];
+    }
+    key[64] = '\0';
+    if (secret_password_store_sync(&cache_key_schema, SECRET_COLLECTION_DEFAULT,
+            "MailCLI encrypted cache key", key, NULL, &error,
+            "database", attribute, NULL)) result = 0;
+    if (error != NULL) g_error_free(error);
+    OPENSSL_cleanse(random_key, sizeof(random_key));
+    if (result != 0) OPENSSL_cleanse(key, 65);
+    return result;
+#endif
+}
+
+static int fsync_parent_directory(const char *path)
+{
+    char directory[PATH_MAX];
+    char *slash;
+    int fd;
+    size_t length = strlen(path);
+    if (length >= sizeof(directory)) return -1;
+    memcpy(directory, path, length + 1);
+    slash = strrchr(directory, '/');
+    if (slash == NULL) memcpy(directory, ".", 2);
+    else if (slash == directory) slash[1] = '\0';
+    else *slash = '\0';
+    fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int result = fsync(fd);
+    close(fd);
+    return result;
+}
+
+static int prepare_encrypted_database(const char *path, char key[65])
+{
+    char lock_path[PATH_MAX], temporary[PATH_MAX] = {0};
+    sqlite3 *source = NULL;
+    int lock_fd = -1, temp_fd = -1, result = -1;
+    int written = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    if (written < 0 || (size_t)written >= sizeof(lock_path)) return -1;
+    lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+    if (lock_fd < 0 || fchmod(lock_fd, S_IRUSR | S_IWUSR) != 0 || flock(lock_fd, LOCK_EX) != 0)
+        goto done;
+
+    struct stat info;
+    int exists = 0, plaintext = 0;
+    if (read_database_header(path, &info, &exists, &plaintext) != 0) goto done;
+    int key_result = cache_key_load(path, key);
+    if (key_result < 0 || (key_result == 1 && exists && !plaintext)) goto done;
+    if (key_result == 1 && cache_key_create(path, key) != 0) {
+        fprintf(stderr, "Não foi possível criar a chave do cache no cofre do sistema.\n");
+        goto done;
+    }
+    if (!exists || !plaintext) { result = 0; goto done; }
+    if (sqlite3_open_v2(path, &source, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX |
+            SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) goto done;
+    (void)sqlite3_busy_timeout(source, 5000);
+    if (sqlite3_exec(source, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
+            NULL, NULL, NULL) != SQLITE_OK) goto done;
+    written = snprintf(temporary, sizeof(temporary), "%s.migrating.XXXXXX", path);
+    if (written < 0 || (size_t)written >= sizeof(temporary)) goto done;
+    temp_fd = mkstemp(temporary);
+    if (temp_fd < 0 || fchmod(temp_fd, S_IRUSR | S_IWUSR) != 0) goto done;
+    close(temp_fd);
+    temp_fd = -1;
+    char *attach = sqlite3_mprintf("ATTACH DATABASE %Q AS encrypted KEY %Q", temporary, key);
+    if (attach == NULL) goto done;
+    int sql_result = sqlite3_exec(source, attach, NULL, NULL, NULL);
+    sqlite3_free(attach);
+    if (sql_result != SQLITE_OK ||
+        sqlite3_exec(source, "SELECT sqlcipher_export('encrypted'); DETACH DATABASE encrypted;",
+            NULL, NULL, NULL) != SQLITE_OK) goto done;
+    if (sqlite3_close(source) != SQLITE_OK) { source = NULL; goto done; }
+    source = NULL;
+    temp_fd = open(temporary, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (temp_fd < 0 || fsync(temp_fd) != 0) goto done;
+    close(temp_fd);
+    temp_fd = -1;
+    if (rename(temporary, path) != 0 || fsync_parent_directory(path) != 0) goto done;
+    result = 0;
+done:
+    if (source != NULL) sqlite3_close(source);
+    if (temp_fd >= 0) close(temp_fd);
+    if (result != 0 && temporary[0] != '\0') unlink(temporary);
+    if (lock_fd >= 0) { (void)flock(lock_fd, LOCK_UN); close(lock_fd); }
+    return result;
+}
+
+#ifdef MAILCLI_TESTING
+void storage_test_apply_key(sqlite3 *db)
+{
+    static const char key[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    (void)sqlite3_key(db, key, (int)(sizeof(key) - 1));
+}
+#endif
+
 static int resolve_ca_file(const char *input, char *output, size_t capacity)
 {
     char resolved[PATH_MAX];
@@ -67,12 +278,18 @@ static int resolve_ca_file(const char *input, char *output, size_t capacity)
 int storage_open(sqlite3 **db, const char *path)
 {
     int result;
+    char key[65] = {0};
     sqlite3_stmt *version_statement = NULL;
     int schema_version = 0;
     int path_status;
     struct stat path_info;
     if (db == NULL || path == NULL) return -1;
     *db = NULL;
+    if (prepare_encrypted_database(path, key) != 0) {
+        OPENSSL_cleanse(key, sizeof(key));
+        fprintf(stderr, "Não foi possível desbloquear ou preparar o cache criptografado.\n");
+        return -1;
+    }
     path_status = lstat(path, &path_info);
     if ((path_status == 0 && !S_ISREG(path_info.st_mode)) ||
         (path_status != 0 && errno != ENOENT)) {
@@ -81,9 +298,16 @@ int storage_open(sqlite3 **db, const char *path)
     }
     result = sqlite3_open_v2(path, db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
         SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, NULL);
+    if (result == SQLITE_OK) result = sqlite3_key(*db, key, 64);
+    OPENSSL_cleanse(key, sizeof(key));
     if (result != SQLITE_OK) {
         fprintf(stderr, "Não foi possível abrir o banco: %s\n", *db != NULL ? sqlite3_errmsg(*db) : "erro de alocação");
         if (*db != NULL) sqlite3_close(*db);
+        *db = NULL;
+        return -1;
+    }
+    if (exec_sql(*db, "PRAGMA cipher_memory_security=ON;") != 0) {
+        sqlite3_close(*db);
         *db = NULL;
         return -1;
     }
@@ -99,7 +323,7 @@ int storage_open(sqlite3 **db, const char *path)
         schema_version = sqlite3_column_int(version_statement, 0);
     else result = SQLITE_ERROR;
     sqlite3_finalize(version_statement);
-    if (result != SQLITE_OK || schema_version > 13) {
+    if (result != SQLITE_OK || schema_version > 15) {
         fprintf(stderr, "Versão do banco mailcli não suportada.\n");
         sqlite3_close(*db);
         *db = NULL;
@@ -110,7 +334,7 @@ int storage_open(sqlite3 **db, const char *path)
         *db = NULL;
         return -1;
     }
-    if (schema_version == 13) return 0;
+    if (schema_version == 15) return 0;
     if (
         exec_sql(*db, "BEGIN IMMEDIATE;") != 0 || exec_sql(*db, schema) != 0 ||
         (schema_version == 1 && exec_sql(*db,
@@ -148,12 +372,93 @@ int storage_open(sqlite3 **db, const char *path)
             "ALTER TABLE cached_messages ADD COLUMN category INTEGER NOT NULL DEFAULT -1;") != 0) ||
         (schema_version < 12 && exec_sql(*db, feature_schema) != 0) ||
         (schema_version < 13 && exec_sql(*db, "ALTER TABLE mailbox_cache ADD COLUMN uidnext INTEGER NOT NULL DEFAULT 0 CHECK(uidnext BETWEEN 0 AND 4294967295);") != 0) ||
-        exec_sql(*db, "PRAGMA user_version=13;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
+        (schema_version < 14 && exec_sql(*db,
+            "CREATE VIRTUAL TABLE IF NOT EXISTS cached_messages_fts USING fts5("
+            "account_id UNINDEXED,mailbox UNINDEXED,uidvalidity UNINDEXED,"
+            "sender,subject,sent_at,body,content='cached_messages',content_rowid='rowid');"
+            "CREATE TRIGGER IF NOT EXISTS cached_messages_fts_ai AFTER INSERT ON cached_messages BEGIN "
+            "INSERT INTO cached_messages_fts(rowid,account_id,mailbox,uidvalidity,sender,subject,sent_at,body) "
+            "VALUES(new.rowid,new.account_id,new.mailbox,new.uidvalidity,new.sender,new.subject,new.sent_at,new.body); END;"
+            "CREATE TRIGGER IF NOT EXISTS cached_messages_fts_ad AFTER DELETE ON cached_messages BEGIN "
+            "INSERT INTO cached_messages_fts(cached_messages_fts,rowid,account_id,mailbox,uidvalidity,sender,subject,sent_at,body) "
+            "VALUES('delete',old.rowid,old.account_id,old.mailbox,old.uidvalidity,old.sender,old.subject,old.sent_at,old.body); END;"
+            "CREATE TRIGGER IF NOT EXISTS cached_messages_fts_au AFTER UPDATE ON cached_messages BEGIN "
+            "INSERT INTO cached_messages_fts(cached_messages_fts,rowid,account_id,mailbox,uidvalidity,sender,subject,sent_at,body) "
+            "VALUES('delete',old.rowid,old.account_id,old.mailbox,old.uidvalidity,old.sender,old.subject,old.sent_at,old.body);"
+            "INSERT INTO cached_messages_fts(rowid,account_id,mailbox,uidvalidity,sender,subject,sent_at,body) "
+            "VALUES(new.rowid,new.account_id,new.mailbox,new.uidvalidity,new.sender,new.subject,new.sent_at,new.body); END;"
+            "INSERT INTO cached_messages_fts(cached_messages_fts) VALUES('rebuild');") != 0) ||
+        (schema_version < 15 && exec_sql(*db,
+            "ALTER TABLE mailbox_cache ADD COLUMN highestmodseq INTEGER NOT NULL DEFAULT 0 CHECK(highestmodseq >= 0);") != 0) ||
+        exec_sql(*db, "PRAGMA user_version=15;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
         (void)sqlite3_exec(*db, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(*db);
         *db = NULL;
         return -1;
     }
+    return 0;
+}
+
+static char *fts_phrase(const char *query)
+{
+    size_t length = strlen(query), quotes = 0;
+    if (length == 0 || length > 1024) return NULL;
+    for (size_t i = 0; i < length; ++i) if (query[i] == '"') ++quotes;
+    if (length > SIZE_MAX - quotes - 3) return NULL;
+    char *phrase = malloc(length + quotes + 3);
+    if (phrase == NULL) return NULL;
+    size_t out = 0;
+    phrase[out++] = '"';
+    for (size_t i = 0; i < length; ++i) {
+        if (query[i] == '"') phrase[out++] = '"';
+        phrase[out++] = query[i];
+    }
+    phrase[out++] = '"';
+    phrase[out] = '\0';
+    return phrase;
+}
+
+int storage_messages_search_local(sqlite3 *db, const char *email, const char *mailbox,
+                                  const char *query, MailMessage *messages,
+                                  size_t capacity, size_t *message_count)
+{
+    static const char sql[] =
+        "SELECT cm.uid,cm.sender,cm.subject,cm.sent_at,cm.body,cm.is_read,cm.is_starred,cm.message_id,cm.category "
+        "FROM cached_messages_fts AS f JOIN cached_messages AS cm ON cm.rowid=f.rowid "
+        "JOIN accounts AS a ON a.id=cm.account_id "
+        "WHERE cached_messages_fts MATCH ? AND a.email=? COLLATE NOCASE AND cm.mailbox=? "
+        "ORDER BY bm25(cached_messages_fts),cm.uid DESC LIMIT ?";
+    sqlite3_stmt *statement = NULL;
+    char *phrase;
+    int result;
+    if (message_count != NULL) *message_count = 0;
+    if (db == NULL || email == NULL || mailbox == NULL || query == NULL ||
+        messages == NULL || capacity == 0 || message_count == NULL ||
+        (phrase = fts_phrase(query)) == NULL) return -1;
+    if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
+    result = sqlite3_prepare_v2(db, sql, -1, &statement, NULL);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, phrase, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 3, mailbox, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 4, (sqlite3_int64)capacity);
+    free(phrase);
+    while (result == SQLITE_OK && (result = sqlite3_step(statement)) == SQLITE_ROW) {
+        MailMessage *message = &messages[*message_count];
+        message->uid = (unsigned long)sqlite3_column_int64(statement, 0);
+        (void)snprintf(message->from, sizeof(message->from), "%s", sqlite3_column_text(statement, 1));
+        (void)snprintf(message->subject, sizeof(message->subject), "%s", sqlite3_column_text(statement, 2));
+        (void)snprintf(message->date, sizeof(message->date), "%s", sqlite3_column_text(statement, 3));
+        (void)snprintf(message->body, sizeof(message->body), "%s", sqlite3_column_text(statement, 4));
+        message->is_read = sqlite3_column_int(statement, 5);
+        message->is_starred = sqlite3_column_int(statement, 6);
+        (void)snprintf(message->message_id, sizeof(message->message_id), "%s", sqlite3_column_text(statement, 7));
+        message->category = (MailCategory)sqlite3_column_int(statement, 8);
+        ++*message_count;
+        result = SQLITE_OK;
+    }
+    if (result == SQLITE_OK) result = SQLITE_DONE;
+    sqlite3_finalize(statement);
+    if (result != SQLITE_DONE) { *message_count = 0; return -1; }
     return 0;
 }
 
@@ -243,14 +548,16 @@ int storage_feature_delete(sqlite3 *db, const char *email, const char *kind, con
     return result == SQLITE_DONE ? 0 : -1;
 }
 
-int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+int storage_messages_save_checkpoint_modseq(sqlite3 *db, const char *email, const char *mailbox,
                                  unsigned long uidvalidity, const MailMessage *messages,
-                                 size_t message_count, unsigned long uidnext)
+                                 size_t message_count, unsigned long uidnext,
+                                 unsigned long highestmodseq)
 {
     sqlite3_stmt *statement = NULL;
     int result;
     if (db == NULL || email == NULL || mailbox == NULL || mailbox[0] == '\0' ||
         uidvalidity == 0 || uidvalidity > UINT32_MAX || uidnext > UINT32_MAX ||
+        highestmodseq > INT64_MAX ||
         (messages == NULL && message_count != 0) || message_count > MAILCLI_INBOX_LIMIT) return -1;
     for (size_t i = 0; i < message_count; ++i)
         if (messages[i].uid == 0 || messages[i].uid > INT64_MAX ||
@@ -258,14 +565,15 @@ int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char 
             messages[i].category > MAIL_CATEGORY_PURCHASES) return -1;
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
     result = sqlite3_prepare_v2(db,
-        "INSERT INTO mailbox_cache(account_id,mailbox,uidvalidity,synced_at,uidnext) "
-        "SELECT id,?,?,CURRENT_TIMESTAMP,? FROM accounts WHERE email=? COLLATE NOCASE "
-        "ON CONFLICT(account_id,mailbox) DO UPDATE SET uidvalidity=excluded.uidvalidity,synced_at=excluded.synced_at,uidnext=excluded.uidnext",
+        "INSERT INTO mailbox_cache(account_id,mailbox,uidvalidity,synced_at,uidnext,highestmodseq) "
+        "SELECT id,?,?,CURRENT_TIMESTAMP,?,? FROM accounts WHERE email=? COLLATE NOCASE "
+        "ON CONFLICT(account_id,mailbox) DO UPDATE SET uidvalidity=excluded.uidvalidity,synced_at=excluded.synced_at,uidnext=excluded.uidnext,highestmodseq=excluded.highestmodseq",
         -1, &statement, NULL);
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, mailbox, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 2, (sqlite3_int64)uidvalidity);
     if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 3, (sqlite3_int64)uidnext);
-    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 4, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 4, (sqlite3_int64)highestmodseq);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 5, email, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_step(statement);
     if (result == SQLITE_DONE && sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
     sqlite3_finalize(statement);
@@ -307,6 +615,14 @@ int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char 
     return (result == SQLITE_OK || result == SQLITE_DONE) ? 0 : -1;
 }
 
+int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+                                 unsigned long uidvalidity, const MailMessage *messages,
+                                 size_t message_count, unsigned long uidnext)
+{
+    return storage_messages_save_checkpoint_modseq(db, email, mailbox, uidvalidity,
+        messages, message_count, uidnext, 0);
+}
+
 int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
                                  unsigned long uidvalidity, const MailMessage *messages,
                                  size_t message_count)
@@ -322,20 +638,22 @@ int storage_messages_save_recent(sqlite3 *db, const char *email, unsigned long u
                                                  messages, message_count);
 }
 
-int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+int storage_messages_load_checkpoint_modseq(sqlite3 *db, const char *email, const char *mailbox,
                                  MailMessage *messages, size_t capacity,
-                                 size_t *message_count, unsigned long *uidvalidity, unsigned long *uidnext)
+                                 size_t *message_count, unsigned long *uidvalidity,
+                                 unsigned long *uidnext, unsigned long *highestmodseq)
 {
     sqlite3_stmt *statement = NULL;
     int result;
     if (db == NULL || email == NULL || mailbox == NULL || messages == NULL || capacity == 0 ||
-        message_count == NULL || uidvalidity == NULL || uidnext == NULL) return -1;
+        message_count == NULL || uidvalidity == NULL || uidnext == NULL || highestmodseq == NULL) return -1;
     if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
     *message_count = 0;
     *uidvalidity = 0;
     *uidnext = 0;
+    *highestmodseq = 0;
     result = sqlite3_prepare_v2(db,
-        "SELECT mc.uidvalidity,cm.uid,cm.sender,cm.subject,cm.sent_at,cm.body,cm.is_read,cm.is_starred,cm.message_id,cm.category,mc.uidnext "
+        "SELECT mc.uidvalidity,cm.uid,cm.sender,cm.subject,cm.sent_at,cm.body,cm.is_read,cm.is_starred,cm.message_id,cm.category,mc.uidnext,mc.highestmodseq "
         "FROM mailbox_cache mc LEFT JOIN cached_messages cm "
         "ON cm.account_id=mc.account_id AND cm.mailbox=mc.mailbox AND cm.uidvalidity=mc.uidvalidity "
         "WHERE mc.account_id=(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) AND mc.mailbox=? "
@@ -347,6 +665,7 @@ int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char 
         MailMessage *message = &messages[*message_count];
         *uidvalidity = (unsigned long)sqlite3_column_int64(statement, 0);
         *uidnext = (unsigned long)sqlite3_column_int64(statement, 10);
+        *highestmodseq = (unsigned long)sqlite3_column_int64(statement, 11);
         if (sqlite3_column_type(statement, 1) == SQLITE_NULL) {
             /* The LEFT JOIN row still carries UIDVALIDITY for an empty cache. */
             result = SQLITE_OK;
@@ -366,8 +685,18 @@ int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char 
     }
     if (result == SQLITE_OK) result = SQLITE_DONE;
     sqlite3_finalize(statement);
-    if (result != SQLITE_DONE) { *message_count = 0; *uidvalidity = 0; *uidnext = 0; return -1; }
+    if (result != SQLITE_DONE) { *message_count = 0; *uidvalidity = 0; *uidnext = 0; *highestmodseq = 0; return -1; }
     return 0;
+}
+
+int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+                                 MailMessage *messages, size_t capacity,
+                                 size_t *message_count, unsigned long *uidvalidity,
+                                 unsigned long *uidnext)
+{
+    unsigned long highestmodseq = 0;
+    return storage_messages_load_checkpoint_modseq(db, email, mailbox, messages,
+        capacity, message_count, uidvalidity, uidnext, &highestmodseq);
 }
 
 int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,

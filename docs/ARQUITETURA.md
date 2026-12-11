@@ -2,7 +2,7 @@
 
 ## Estado atual
 
-A árvore contém interface de linha de comando, TUI ncursesw, persistência SQLite para contas e até 300 mensagens recentes por pasta, detecção de provedores e transporte IMAP/SMTP por libcurl. A sessão ativa reutiliza a credencial durante atualização e envio. Conta, mailbox, UIDVALIDITY e UID identificam a cópia local, que é atualizada em uma transação SQLite; UIDNEXT por conta/pasta orienta a descoberta de UIDs novos, enquanto a reconciliação de membros atualiza flags e detecta remoções. A TUI executa tarefas de rede em uma fila limitada de workers e integra os resultados no laço principal. As mensagens têm categoria persistida: Gmail fornece rótulos via `X-GM-LABELS`, outros provedores usam regras locais de cabeçalhos. Há filtros locais sobre as mensagens carregadas, ações de marcação, arquivo, exclusão, resposta, encaminhamento, rascunhos e envio/recebimento MIME de anexos. A TUI navega com teclado e mouse.
+A árvore contém interface de linha de comando, TUI ncursesw, persistência SQLite para contas e até 300 mensagens recentes por pasta, detecção de provedores e transporte IMAP/SMTP por libcurl. A sessão ativa reutiliza a credencial durante atualização e envio. Conta, mailbox, UIDVALIDITY e UID identificam a cópia local, que é atualizada em uma transação SQLite; UIDNEXT por conta/pasta orienta a descoberta de UIDs novos, enquanto a reconciliação de membros atualiza flags e detecta remoções. Quando o servidor anuncia CONDSTORE, o MailCLI persiste HIGHESTMODSEQ por pasta e usa `UID FETCH ... CHANGEDSINCE` para buscar alterações de flags, mantendo a reconciliação de membros e o fallback tradicional. A TUI executa tarefas de rede em uma fila limitada de workers e integra os resultados no laço principal. As mensagens têm categoria persistida: Gmail fornece rótulos via `X-GM-LABELS`, outros provedores usam regras locais de cabeçalhos. A busca offline usa FTS5 sobre remetente, assunto, data e corpo em cache. Há filtros locais sobre as mensagens carregadas, ações de marcação, arquivo, exclusão, resposta, encaminhamento, rascunhos e envio/recebimento MIME de anexos. A TUI navega com teclado e mouse.
 
 ## Camadas implementadas
 
@@ -17,7 +17,7 @@ CLI / TUI
           ├── `imap.c` → comandos e sincronização IMAP
           ├── `smtp.c` → envio SMTP
           └── `mime.c` → parser MIME limitado
-`storage.c` → SQLite, migrações, cache e checkpoint UIDNEXT
+`storage.c` → SQLite, migrações, cache, FTS5 e checkpoints UIDNEXT/HIGHESTMODSEQ
 `auth_task.c` / `oauth.c` → tarefas de autenticação, OAuth e libsecret
 ```
 
@@ -33,9 +33,9 @@ Ao trocar de conta ou encerrar a TUI, as tarefas de rede recebem cancelamento co
 
 ## Fluxos principais
 
-- **Sincronização:** ler capacidades, conectar com TLS validado, autenticar, enumerar mailboxes, selecionar, comparar UIDVALIDITY, atualizar metadados e buscar corpo sob demanda. UIDNEXT é armazenado por conta/pasta (esquema 13) e usado para descobrir UIDs novos sem pressupor sequência; a listagem de membros ainda é reconciliada para detectar remoções, undelete e flags. Sem UIDNEXT ou após mudança de UIDVALIDITY, usa busca completa. CONDSTORE/QRESYNC fazem parte da expansão planejada para P3.
+- **Sincronização:** conectar com TLS validado, autenticar, consultar capacidades, comparar UIDVALIDITY, atualizar metadados e buscar corpo sob demanda. UIDNEXT é armazenado por conta/pasta (esquema 13) e usado para descobrir UIDs novos sem pressupor sequência; a listagem de membros ainda é reconciliada para detectar remoções e undelete. HIGHESTMODSEQ passou a ser armazenado no esquema 15; com CONDSTORE, flags de mensagens existentes usam CHANGEDSINCE e, sem suporte ou após rejeição, usam FETCH FLAGS completo. QRESYNC ainda não é utilizado.
 - **Envio:** `mail_application_send` valida a solicitação e delega composição/transporte MIME a libcurl SMTP Submission com TLS e autenticação. No modo TUI, a tarefa retorna ao laço principal enquanto o envio continua; o resultado atualiza contato/rascunho na thread principal. Por padrão, a cópia em Enviados depende do provedor. A preferência por conta `sent-folder` habilita IMAP `APPEND` dos mesmos bytes MIME após aceitação SMTP. Falha da cópia é um resultado distinto e não provoca reenvio; veja [Enviados](ENVIADOS.md).
-- **Busca:** filtros locais percorrem campos das mensagens já carregadas, incluindo somente o corpo presente no cache; não há índice FTS5.
+- **Busca:** a busca local FTS5 opera sobre os campos armazenados e limita-se ao corpo presente no cache; busca remota continua usando critérios IMAP do servidor.
 
 ## Fases
 
@@ -50,7 +50,7 @@ stdout/stderr são consumidos simultaneamente para evitar bloqueio de pipe.
 classificação conservadora da disponibilidade do corpo no cache.
 `include/version.h` é a fonte de versão para o executável e para os tarballs.
 
-A P1 foi concluída na versão 2.1.0. A versão 2.2.0 extraiu serviços compartilhados de caixa, leitura, busca e backup; migrou tarefas de rede e autenticação para a fila limitada; separou transporte, IMAP, SMTP e MIME; e adicionou checkpoint UIDNEXT. O diálogo de autenticação continua modal. Busca FTS5, cache criptografado e CONDSTORE/QRESYNC não fazem parte da implementação atual.
+A P1 foi concluída na versão 2.1.0. A versão 2.2.0 extraiu serviços compartilhados de caixa, leitura, busca e backup; migrou tarefas de rede e autenticação para a fila limitada; separou transporte, IMAP, SMTP e MIME; e adicionou checkpoint UIDNEXT. A versão 2.3.0 adiciona FTS5, SQLCipher, busca JSON tipada, descoberta de Enviados por SPECIAL-USE/UTF-7, pacotes locais Debian/Arch e atualização de flags com CONDSTORE. QRESYNC não está implementado; detalhes da chave e migração do cache estão em [segurança e retenção](CACHE_SECURITY.md). O diálogo de autenticação continua modal.
 
 ## Autenticação e cancelamento em 2.1.0
 

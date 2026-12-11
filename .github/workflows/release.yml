@@ -25,9 +25,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config python3 \
+          sudo apt-get install -y build-essential pkg-config dpkg-dev python3 \
             libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
-            libncurses-dev libsecret-1-dev libsqlite3-dev libssl-dev
+            libncurses-dev libsecret-1-dev libsqlcipher-dev libssl-dev
       - name: Build and validate
         run: |
           make test
@@ -36,7 +36,7 @@ jobs:
       - name: Package
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          make dist package
+          make dist package package-deb
       - uses: actions/upload-artifact@v4
         with:
           name: mailcli-ubuntu-24.04-x86_64

@@ -31,6 +31,14 @@ static int imap_authenticate_calls;
 static int imap_fetch_calls;
 static int imap_fetch_result;
 
+int __wrap_network_imap_find_sent_mailbox(const Account *account, const char *username,
+        const char *secret, int oauth2, char mailbox[256], char *error, size_t error_size)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)error; (void)error_size;
+    (void)snprintf(mailbox, 256, "%s", "Enviados/台北");
+    return 0;
+}
+
 int __wrap_oauth_login_mode_load(const char *email, char *mode, size_t capacity)
 {
     (void)email;
@@ -112,13 +120,29 @@ int __wrap_network_imap_authenticate(const Account *account, const char *usernam
     return 0;
 }
 
-int __wrap_network_imap_sync_checkpoint(const Account *account, const char *username,
+int __wrap_network_imap_list_mailboxes_cancelable(const Account *account,
+    const char *username, const char *secret, int oauth2, char mailboxes[][256],
+    size_t capacity, size_t *count, char *error, size_t error_size,
+    atomic_bool *cancel_requested)
+{
+    (void)account; (void)username; (void)secret; (void)oauth2; (void)cancel_requested;
+    if (error && error_size) error[0] = '\0';
+    if (!mailboxes || !count || capacity < 2) return -1;
+    (void)snprintf(mailboxes[0], 256, "INBOX");
+    (void)snprintf(mailboxes[1], 256, "Sent Items");
+    *count = 2;
+    return 0;
+}
+
+int __wrap_network_imap_sync_checkpoint_modseq(const Account *account, const char *username,
         const char *secret, int oauth2, const char *mailbox,
         const MailMessage *cached_messages, size_t cached_count,
         unsigned long cached_uidvalidity, MailMessage *messages, size_t capacity,
-        size_t *message_count, unsigned long *uidvalidity, char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext)
+        size_t *message_count, unsigned long *uidvalidity, char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext, unsigned long cached_highestmodseq, unsigned long *highestmodseq)
 {
-    (void)cancel_requested; (void)cached_uidnext; if (uidnext) *uidnext = 0;
+    (void)cancel_requested; (void)cached_uidnext; (void)cached_highestmodseq;
+    if (uidnext) *uidnext = 0;
+    if (highestmodseq) *highestmodseq = 0;
     (void)account;
     (void)username;
     (void)secret;
@@ -239,6 +263,7 @@ static void create_cached_test_account(void)
     (void)snprintf(message.body, sizeof(message.body), "%s", "Cached body for the offline test.");
     assert(storage_messages_save_recent_mailbox(db, TEST_EMAIL, "INBOX", 77,
         &message, 1) == 0);
+    assert(storage_contact_save(db, TEST_EMAIL, "person@example.net") == 0);
     assert(sqlite3_close(db) == SQLITE_OK);
 }
 
@@ -250,6 +275,8 @@ static void remove_test_data(const char *root)
     (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3-shm", root);
     (void)unlink(path);
     (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3", root);
+    (void)unlink(path);
+    (void)snprintf(path, sizeof(path), "%s/mailcli/mailcli.sqlite3.lock", root);
     (void)unlink(path);
     (void)snprintf(path, sizeof(path), "%s/mailcli", root);
     assert(rmdir(path) == 0);
@@ -523,6 +550,30 @@ static void test_json_contract(void)
     assert(json_object_object_get_ex(json_object_array_get_idx(data, 0), "body_availability", &field));
     assert(strcmp(json_object_get_string(field), "preview") == 0);
     json_object_put(root);
+    char *accounts[] = {"mailcli", "--json", "accounts", NULL};
+    assert(run_cli_captured(3, accounts, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 1);
+    struct json_object *account = json_object_array_get_idx(data, 0);
+    assert(json_object_object_get_ex(account, "imap_port", &field) &&
+        json_object_get_int(field) == 993);
+    json_object_put(root);
+    char *contacts[] = {"mailcli", "--json", "contacts", TEST_EMAIL, NULL};
+    assert(run_cli_captured(4, contacts, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 1);
+    assert(json_object_object_get_ex(json_object_array_get_idx(data, 0), "email", &field));
+    assert(strcmp(json_object_get_string(field), "person@example.net") == 0);
+    json_object_put(root);
+    char *folders[] = {"mailcli", "--json", "folders", TEST_EMAIL, NULL};
+    assert(run_cli_captured(4, folders, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 2);
+    assert(strcmp(json_object_get_string(json_object_array_get_idx(data, 1)), "Sent Items") == 0);
+    json_object_put(root);
     char *bad[] = {"mailcli", "--json", "unknown", NULL};
     assert(run_cli_captured(3, bad, output, sizeof(output)) == 2);
     root = json_tokener_parse(output); assert(root);
@@ -545,6 +596,11 @@ static void test_json_contract(void)
     json_object_put(root);
     char *clear[] = {"mailcli", "sent-folder", TEST_EMAIL, "clear", NULL};
     assert(run_cli_captured(4, clear, output, sizeof(output)) == 0);
+    char *discover[] = {"mailcli", "sent-folder", TEST_EMAIL, "discover", NULL};
+    assert(run_cli_captured(4, discover, output, sizeof(output)) == 0);
+    char *discovered_show[] = {"mailcli", "sent-folder", TEST_EMAIL, "show", NULL};
+    assert(run_cli_captured(4, discovered_show, output, sizeof(output)) == 0);
+    assert(strstr(output, "Enviados/台北") != NULL);
     char *inject[] = {"mailcli", "sent-folder", TEST_EMAIL, "set", "Sent\r\nLOGOUT", NULL};
     assert(run_cli_captured(5, inject, output, sizeof(output)) == 2);
     char *watch[] = {"mailcli", "--json", "watch", TEST_EMAIL, NULL};
@@ -574,6 +630,13 @@ int main(void)
     char *offline_args[] = {"mailcli", "inbox", TEST_EMAIL, "--offline", NULL};
     reset_call_counts();
     assert(run_cli_captured(4, offline_args, output, sizeof(output)) == 0);
+    assert(strstr(output, "Offline cached subject") != NULL);
+    assert_no_auth_or_network_calls();
+
+    char *local_search_args[] = {
+        "mailcli", "inbox", TEST_EMAIL, "--offline", "--local-search", "cached", NULL
+    };
+    assert(run_cli_captured(6, local_search_args, output, sizeof(output)) == 0);
     assert(strstr(output, "Offline cached subject") != NULL);
     assert_no_auth_or_network_calls();
 

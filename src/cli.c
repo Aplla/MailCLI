@@ -63,7 +63,7 @@ static int choose_oauth_login(void);
 static void print_imap_auth_error(const Account *account, const char *email, const char *error);
 static void format_localized_date(const char *source, char output[64]);
 static int unicode_ui_enabled(void);
-static int print_accounts(sqlite3 *db);
+static int print_accounts(sqlite3 *db, int json_output);
 static void print_notice(const char *title, const char *message);
 static void print_error_message(const char *message);
 static void print_text_lines(const char *title, const char *const *lines, size_t count);
@@ -77,7 +77,7 @@ static int open_feature_db(sqlite3 **db);
 
 static void print_help(const char *program)
 {
-    puts("mailcli --json COMMAND ...  |  sent-folder EMAIL show|clear|set MAILBOX");
+    puts("mailcli --json COMMAND ...  |  sent-folder EMAIL show|clear|discover|set MAILBOX");
     if (unicode_ui_enabled()) {
         const char *language = i18n_language();
         puts(strcmp(language, "pt_BR") == 0 ? "╭─────────────────────── MAILCLI — CORREIO NO TERMINAL ───────────────────────╮" :
@@ -476,7 +476,8 @@ static int account_command(int argc, char **argv)
         print_account_help(argv[0], argv[1]);
         return 0;
     }
-    if ((strcmp(argv[1], "accounts") == 0 && argc != 2) ||
+    if ((strcmp(argv[1], "accounts") == 0 && argc != 2 &&
+         !(argc == 4 && strcmp(argv[2], "--format") == 0 && strcmp(argv[3], "json") == 0)) ||
         (strcmp(argv[1], "account-remove") == 0 && argc != 3) ||
         (strcmp(argv[1], "oauth-client") == 0 && argc != 4) ||
         (strcmp(argv[1], "account-add") == 0 && argc != 3 && argc != 7)) {
@@ -487,7 +488,7 @@ static int account_command(int argc, char **argv)
     path = storage_default_path();
     if (path == NULL || storage_open(&db, path) != 0) return 1;
     if (strcmp(argv[1], "accounts") == 0) {
-        result = print_accounts(db) == 0 ? 0 : 1;
+        result = print_accounts(db, argc == 4) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "account-remove") == 0) {
         if (storage_account_remove(db, argv[2]) == 0) {
             oauth_forget(argv[2]);
@@ -832,42 +833,76 @@ static void print_error_value(const char *prefix, const char *value)
     fputc('\n', stderr);
 }
 
-static int print_accounts(sqlite3 *db)
+static int print_accounts(sqlite3 *db, int json_output)
 {
     sqlite3_stmt *statement = NULL;
     int result = sqlite3_prepare_v2(db,
-        "SELECT email,imap_host,imap_port,smtp_host,smtp_port FROM accounts ORDER BY email",
+        "SELECT email,display_name,imap_host,imap_port,smtp_host,smtp_port FROM accounts ORDER BY email",
         -1, &statement, NULL);
     int found = 0;
     int framed = unicode_ui_enabled();
     if (result != SQLITE_OK) return -1;
-    if (framed) {
+    struct json_object *array = json_output ? json_object_new_array() : NULL;
+    if (json_output && array == NULL) { sqlite3_finalize(statement); return -1; }
+    if (json_output) framed = 0;
+    if (framed && !json_output) {
         box_open("CONTAS CADASTRADAS");
         box_line(_("E-mail                         IMAP                    SMTP"));
         box_line("─────────────────────────────────────────────────────────────────────────");
-    } else puts("E-mail                         IMAP                    SMTP");
+    } else if (!json_output) puts("E-mail                         IMAP                    SMTP");
     while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
         const char *email = (const char *)sqlite3_column_text(statement, 0);
-        const char *imap = (const char *)sqlite3_column_text(statement, 1);
-        const char *smtp = (const char *)sqlite3_column_text(statement, 3);
+        const char *display_name = (const char *)sqlite3_column_text(statement, 1);
+        const char *imap = (const char *)sqlite3_column_text(statement, 2);
+        const char *smtp = (const char *)sqlite3_column_text(statement, 4);
         char imap_address[96], smtp_address[96], row[256];
         (void)snprintf(imap_address, sizeof(imap_address), "%s:%d", imap ? imap : "",
-            sqlite3_column_int(statement, 2));
+            sqlite3_column_int(statement, 3));
         (void)snprintf(smtp_address, sizeof(smtp_address), "%s:%d", smtp ? smtp : "",
-            sqlite3_column_int(statement, 4));
+            sqlite3_column_int(statement, 5));
+        if (json_output) {
+            struct json_object *item = json_object_new_object();
+            char *safe_email = g_utf8_make_valid(email ? email : "", -1);
+            char *safe_name = g_utf8_make_valid(display_name ? display_name : "", -1);
+            char *safe_imap = g_utf8_make_valid(imap ? imap : "", -1);
+            char *safe_smtp = g_utf8_make_valid(smtp ? smtp : "", -1);
+            if (item == NULL || safe_email == NULL || safe_name == NULL ||
+                safe_imap == NULL || safe_smtp == NULL) {
+                if (item) json_object_put(item);
+                g_free(safe_email); g_free(safe_name); g_free(safe_imap); g_free(safe_smtp);
+                result = SQLITE_NOMEM;
+                break;
+            }
+            int json_ok = json_object_object_add(item, "email", json_object_new_string(safe_email)) == 0 &&
+                json_object_object_add(item, "display_name", json_object_new_string(safe_name)) == 0 &&
+                json_object_object_add(item, "imap_host", json_object_new_string(safe_imap)) == 0 &&
+                json_object_object_add(item, "imap_port", json_object_new_int(sqlite3_column_int(statement, 3))) == 0 &&
+                json_object_object_add(item, "smtp_host", json_object_new_string(safe_smtp)) == 0 &&
+                json_object_object_add(item, "smtp_port", json_object_new_int(sqlite3_column_int(statement, 5))) == 0 &&
+                json_object_array_add(array, item) == 0;
+            g_free(safe_email); g_free(safe_name); g_free(safe_imap); g_free(safe_smtp);
+            if (!json_ok) { json_object_put(item); result = SQLITE_NOMEM; break; }
+            found++;
+            continue;
+        }
         (void)snprintf(row, sizeof(row), "%-30.30s %-23.23s %-23.23s",
             email ? email : "", imap_address, smtp_address);
         if (framed) box_line(row);
         else puts(row);
         found++;
     }
-    if (result == SQLITE_DONE && found == 0) {
+    if (result == SQLITE_DONE && json_output) {
+        const char *serialized = json_object_to_json_string_ext(array, JSON_C_TO_STRING_PLAIN);
+        if (serialized == NULL) result = SQLITE_NOMEM;
+        else puts(serialized);
+    } else if (result == SQLITE_DONE && found == 0) {
         if (framed) box_line(_("Nenhuma conta cadastrada."));
         else puts("(nenhuma conta cadastrada)");
     }
     if (result != SQLITE_DONE) fprintf(stderr, _("Erro ao listar contas: %s\n"), sqlite3_errmsg(db));
     if (framed) box_close();
     sqlite3_finalize(statement);
+    if (array) json_object_put(array);
     return result == SQLITE_DONE ? 0 : -1;
 }
 
@@ -1382,6 +1417,7 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
         cli_session_close(&session); free(messages); return 2;
     }
     int fetch_result;
+    int indexed_local_search = 0;
     if (offline && !remote_search) {
         fetch_result = mail_mailbox_load_recent(session.db, session.email,
             mailbox, messages, MAILCLI_INBOX_LIMIT, &count, &uidvalidity);
@@ -1393,6 +1429,11 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
             fetch_result = 1;
         }
         else fputs("Não há cópia local para esta pasta.\n", stderr);
+        if (fetch_result == 0 && local_filter != NULL && local_filter[0] != '\0') {
+            fetch_result = storage_messages_search_local(session.db, session.email, mailbox,
+                local_filter, messages, MAILCLI_INBOX_LIMIT, &count);
+            indexed_local_search = fetch_result == 0;
+        }
     } else fetch_result = fetch_mailbox(&session, mailbox, query, messages,
         MAILCLI_INBOX_LIMIT, &count, &uidvalidity);
     if (fetch_result == 0) {
@@ -1400,7 +1441,8 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
         int framed = unicode_ui_enabled();
         int colors = terminal_colors_enabled();
         char summary[512];
-        MessageFilter filter = {category, unread, starred, local_filter, filter_from,
+        MessageFilter filter = {category, unread, starred,
+            indexed_local_search ? NULL : local_filter, filter_from,
             filter_subject, after, before};
         for (size_t i = 0; i < count; ++i)
             if (!message_is_snoozed(session.db, session.email, mailbox, messages[i].uid) &&
@@ -1460,26 +1502,44 @@ static int cli_folders_command(int argc, char **argv)
     char folders[128][256] = {{0}}, error[256] = {0};
     size_t count = 0;
     int result = 1;
-    if (argc != 3) { fputs("Uso: mailcli folders EMAIL\n", stderr); return 2; }
+    int json_output = argc == 5 && strcmp(argv[3], "--format") == 0 &&
+        strcmp(argv[4], "json") == 0;
+    if (argc != 3 && !json_output) { fputs("Uso: mailcli folders EMAIL [--format json]\n", stderr); return 2; }
     if (cli_session_open(argv[2], &session, 1) != 0) { cli_session_close(&session); return 1; }
     if (mail_application_list_mailboxes(&session.account, session.imap_user,
             session.secret, session.oauth2, folders, 128, &count,
             error, sizeof(error), NULL) == 0) {
-        int framed = unicode_ui_enabled();
+        result = 0;
+        int framed = !json_output && unicode_ui_enabled();
+        struct json_object *array = json_output ? json_object_new_array() : NULL;
+        if (json_output && array == NULL) {
+            cli_session_close(&session);
+            return 1;
+        }
         if (framed) box_open("PASTAS DA CONTA");
         for (size_t i = 0; i < count; ++i) {
-            if (framed) box_line(folders[i]);
+            if (json_output) {
+                char *safe = g_utf8_make_valid(folders[i], -1);
+                if (safe == NULL) { result = 1; break; }
+                json_object_array_add(array, json_object_new_string(safe));
+                g_free(safe);
+            } else if (framed) box_line(folders[i]);
             else {
                 print_terminal_safe(folders[i], strlen(folders[i]));
                 putchar('\n');
             }
         }
-        if (count == 0) {
+        if (json_output && result == 0) {
+            const char *serialized = json_object_to_json_string_ext(array, JSON_C_TO_STRING_PLAIN);
+            if (serialized == NULL) result = 1;
+            else puts(serialized);
+        } else if (!json_output && count == 0) {
             if (framed) box_line("Nenhuma pasta encontrada.");
             else puts("Nenhuma pasta encontrada.");
         }
         if (framed) box_close();
-        result = 0;
+        if (!json_output) result = 0;
+        if (array) json_object_put(array);
     } else print_error_value("Não foi possível listar as pastas: ", error);
     cli_session_close(&session);
     return result;
@@ -1491,25 +1551,48 @@ static int cli_contacts_command(int argc, char **argv)
     sqlite3 *db = NULL;
     char contacts[32][256] = {{0}};
     size_t count = 0;
-    if (argc != 3) { fputs("Uso: mailcli contacts EMAIL\n", stderr); return 2; }
+    int json_output = argc == 5 && strcmp(argv[3], "--format") == 0 &&
+        strcmp(argv[4], "json") == 0;
+    if (argc != 3 && !json_output) { fputs("Uso: mailcli contacts EMAIL [--format json]\n", stderr); return 2; }
     (void)umask(0077);
     if (path == NULL || storage_open(&db, path) != 0) return 1;
     int result = storage_contacts_recent(db, argv[2], contacts, 32, &count);
     if (result == 0) {
-        int framed = unicode_ui_enabled();
-        if (framed) box_open("CONTATOS RECENTES");
-        for (size_t i = 0; i < count; ++i) {
+        int framed = !json_output && unicode_ui_enabled();
+        struct json_object *array = json_output ? json_object_new_array() : NULL;
+        if (json_output && array == NULL) result = -1;
+        for (size_t i = 0; result == 0 && json_output && i < count; ++i) {
+            struct json_object *item = json_object_new_object();
+            char *safe = g_utf8_make_valid(contacts[i], -1);
+            if (item == NULL || safe == NULL) {
+                if (item) json_object_put(item);
+                g_free(safe);
+                result = -1;
+                break;
+            }
+            json_object_object_add(item, "email", json_object_new_string(safe));
+            json_object_array_add(array, item);
+            g_free(safe);
+        }
+        if (json_output && result == 0) {
+            const char *serialized = json_object_to_json_string_ext(array, JSON_C_TO_STRING_PLAIN);
+            if (serialized == NULL) result = -1;
+            else puts(serialized);
+        }
+        else if (framed) box_open("CONTATOS RECENTES");
+        for (size_t i = 0; result == 0 && !json_output && i < count; ++i) {
             if (framed) box_line(contacts[i]);
             else {
                 print_terminal_safe(contacts[i], strlen(contacts[i]));
                 putchar('\n');
             }
         }
-        if (count == 0) {
+        if (!json_output && count == 0) {
             if (framed) box_line("Nenhum contato recente.");
             else puts("Nenhum contato recente.");
         }
         if (framed) box_close();
+        if (array) json_object_put(array);
     }
     sqlite3_close(db);
     return result == 0 ? 0 : 1;
@@ -1840,10 +1923,32 @@ static int cli_send_command(int argc, char **argv, const char *preset_to,
 static int cli_sent_folder_command(int argc, char **argv)
 {
     if (argc < 4 ||
-        !((argc == 4 && (strcmp(argv[3], "show") == 0 || strcmp(argv[3], "clear") == 0)) ||
+        !((argc == 4 && (strcmp(argv[3], "show") == 0 || strcmp(argv[3], "clear") == 0 ||
+                         strcmp(argv[3], "discover") == 0)) ||
           (argc == 5 && strcmp(argv[3], "set") == 0))) {
-        fputs("Usage: mailcli sent-folder EMAIL show|clear|set MAILBOX\n", stderr);
+        fputs("Usage: mailcli sent-folder EMAIL show|clear|discover|set MAILBOX\n", stderr);
         return 2;
+    }
+    if (strcmp(argv[3], "discover") == 0) {
+        CliSession session;
+        char mailbox[256], error[256] = {0};
+        if (cli_session_open(argv[2], &session, 1) != 0) {
+            cli_session_close(&session);
+            return 1;
+        }
+        int result = mail_application_discover_sent_mailbox(&session.account,
+            session.imap_user, session.secret, session.oauth2, mailbox,
+            error, sizeof(error));
+        if (result == 0)
+            result = storage_feature_save(session.db, argv[2], "preferences",
+                "sent-mailbox", mailbox, "", "", "");
+        if (result == 0) {
+            char notice[320];
+            (void)snprintf(notice, sizeof(notice), "Sent copy folder configured: %s", mailbox);
+            print_notice("SUCCESS", notice);
+        } else print_error_value("Could not discover the Sent folder: ", error);
+        cli_session_close(&session);
+        return result == 0 ? 0 : 1;
     }
     if (argc == 5 && (!argv[4][0] || strlen(argv[4]) > 255 || strpbrk(argv[4], "\r\n")))
         return 2;
@@ -2729,7 +2834,7 @@ static void print_command_help(const char *command)
     else if (strcmp(command, "export") == 0)
         print_notice("USO", _("Usage: mailcli export EMAIL UID [--folder MAILBOX] [--output EXISTING_DIRECTORY]"));
     else if (strcmp(command, "sent-folder") == 0)
-        puts("Usage: mailcli sent-folder EMAIL show|clear|set MAILBOX");
+        puts("Usage: mailcli sent-folder EMAIL show|clear|discover|set MAILBOX");
     else if (strcmp(command, "folders") == 0)
         print_notice("USO", _("Uso: mailcli folders EMAIL"));
     else if (strcmp(command, "contacts") == 0)

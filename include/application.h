@@ -35,6 +35,9 @@ int mail_application_list_mailboxes(const Account *account, const char *username
                                     char mailboxes[][256], size_t capacity,
                                     size_t *count, char *error, size_t error_size,
                                     atomic_bool *cancel_requested);
+int mail_application_discover_sent_mailbox(const Account *account, const char *username,
+                                    const char *secret, int oauth2, char mailbox[256],
+                                    char *error, size_t error_size);
 
 int mail_application_apply_action_cancelable(const Account *account, const char *username,
                                   const char *secret, int oauth2,

@@ -1,4 +1,4 @@
-# Cache, retenção e avaliação de criptografia
+# Cache, retenção e criptografia
 
 ## Disponibilidade observável
 
@@ -24,47 +24,44 @@ retenção do cache.
 Não inferimos completude de um corpo curto: o formato atual do banco não guarda
 essa prova. A TUI avisa ao mostrar a prévia local; online pode buscar novamente
 o corpo. Offline, busca e leitura limitam-se aos campos presentes. O teto de
-resposta IMAP continua sendo 2 MiB para leitura de corpo. A busca local não usa
-FTS5.
+resposta IMAP continua sendo 2 MiB para leitura de corpo. O índice FTS5 pesquisa
+remetente, assunto, data e o corpo atualmente armazenado (até 4095 bytes); não
+recupera conteúdo que não está no cache nem indexa anexos.
 
 Rascunhos, assinaturas, modelos, contatos, filtros, adiamentos e agendamentos
 têm retenção própria e não expiram com a janela de mensagens. Remover uma conta
 remove seus registros por cascata; exportações e anexos permanecem onde o usuário
-os salvou. Exclusão lógica não garante apagamento físico: páginas livres do
-SQLite, WAL, snapshots, backups e SSDs podem conservar bytes anteriores.
+os salvou. Exclusão lógica não garante apagamento físico de páginas, snapshots,
+backups ou cópias antigas em SSDs.
 
-## Proteção atual
+## Proteção em repouso
 
-O SQLite, seu WAL e os dados locais **não têm criptografia em repouso**. O
-diretório usa permissões privadas e o banco usa modo 0600. Isso separa usuários
-Unix comuns, mas não protege contra root, processo malicioso na mesma conta,
-leitura do disco desmontado, cópias externas ou captura de memória/swap.
-Senhas e tokens persistentes ficam no Secret Service; o backup cifrado de
-configurações não cifra o cache nem inclui mensagens, rascunhos ou preferências
-de Enviados. Consulte [BACKUP.md](BACKUP.md).
+O banco, o índice FTS5, WAL e journals são criptografados por SQLCipher. Cada
+arquivo recebe uma chave aleatória de 256 bits gerada pelo OpenSSL e guardada no
+Secret Service. O registro é associado ao caminho do banco por um identificador
+SHA-256; a chave não é escrita no banco, em arquivo auxiliar ou nos argumentos
+da CLI. Buffers de chave da aplicação são limpos após configurar a conexão e
+`cipher_memory_security` é habilitado. O banco e os temporários de migração usam
+permissão 0600, e o diretório de dados usa 0700.
 
-## Decisão P3: criptografia opcional adiada após avaliação
+O cofre bloqueado, indisponível, sem a chave de um banco já cifrado, ou uma chave
+incorreta faz a abertura falhar. Não há fallback para SQLite em claro. Na primeira
+abertura, um banco SQLite legado é exportado para um arquivo SQLCipher temporário
+no mesmo diretório; só depois da exportação, fechamento e `fsync` a migração troca
+o arquivo por `rename`. Um lock file privado serializa a preparação e migração
+entre processos MailCLI. Uma interrupção antes da troca preserva o banco original;
+o temporário da exportação já contém dados cifrados, nunca uma cópia em claro.
 
-O objetivo proposto para uma futura opção é proteger cópias do banco e um disco
-roubado quando a sessão estiver encerrada. Ela não pretende proteger conteúdo
-contra root ou malware enquanto o usuário está autenticado. Criptografar o
-volume pessoal/disco é a alternativa operacional atual; não habilitamos nem
-alteramos configurações do sistema automaticamente.
+A chave não tem mecanismo próprio de exportação ou recuperação. Se o item do
+Secret Service for perdido, o cache cifrado não pode ser recuperado; o usuário
+precisa restaurar a chave do cofre ou remover o cache e sincronizar novamente
+quando tiver acesso à conta. O MailCLI não remove nem substitui automaticamente
+um banco cifrado cuja chave esteja ausente. O banco não está incluído no backup
+de configurações: consulte [BACKUP.md](BACKUP.md). Anexos e EML exportados são
+arquivos separados e não são cifrados pelo SQLCipher.
 
-Uma implementação futura deverá avaliar SQLite com criptografia de páginas
-(incluindo WAL/journal) e sua licença, distribuição e custo. Cifrar apenas o campo
-`body` deixaria metadados, rascunhos, páginas antigas e arquivos auxiliares expostos.
-
-Gestão de chaves proposta: chave aleatória por banco, protegida pelo cofre do
-sistema, com caminho opcional de desbloqueio por passphrase e KDF versionado.
-O cofre indisponível deve falhar fechado, sem fallback para gravação em claro.
-Não armazenar a chave no próprio banco, ao lado dele ou nos argumentos da CLI.
-Definir antes da implementação recuperação/exportação da chave, rotação,
-desbloqueio para uso offline e scripts, limpeza da memória e perda irrecuperável
-quando chave e mecanismo de recuperação forem perdidos.
-
-Critérios de aceitação futuros: migração atômica com espaço insuficiente e
-interrupção, recuperação de backup, chave errada, inspeção de SQLite/WAL/temporários
-sem conteúdo em claro, múltiplas conexões e comparação de desempenho. Nenhuma
-biblioteca nova foi adicionada e nenhuma promessa de cache cifrado foi feita
-nesta versão.
+Essa proteção reduz a exposição de cópias do banco e do disco quando a sessão
+está encerrada. Não protege contra root, malware no processo autenticado, captura
+de memória/swap, nem contra leitura enquanto o usuário está usando o programa.
+Também não é apagamento seguro de SSDs, snapshots ou cópias antigas. Criptografar
+o volume pessoal continua sendo uma proteção complementar adequada.

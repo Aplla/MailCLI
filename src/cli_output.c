@@ -90,7 +90,9 @@ int cli_json_run(int argc, char **argv, int (*dispatch)(int, char **))
     int has_format = 0;
     for (int i = 2; i < argc; ++i) if (strcmp(argv[i], "--format") == 0) has_format = 1;
     if (argc > 2 && !has_format && !help &&
-        (strcmp(argv[2], "inbox") == 0 || strcmp(argv[2], "search") == 0)) {
+        (strcmp(argv[2], "inbox") == 0 || strcmp(argv[2], "search") == 0 ||
+         strcmp(argv[2], "accounts") == 0 || strcmp(argv[2], "folders") == 0 ||
+         strcmp(argv[2], "contacts") == 0)) {
         arguments[child_argc++] = (char *)"--format";
         arguments[child_argc++] = (char *)"json";
     }

@@ -253,13 +253,15 @@ int __wrap_network_imap_authenticate(const Account *account, const char *usernam
     _exit(41);
 }
 
-int __wrap_network_imap_sync_checkpoint(const Account *account, const char *username,
+int __wrap_network_imap_sync_checkpoint_modseq(const Account *account, const char *username,
     const char *secret, int oauth2, const char *mailbox, const MailMessage *cached_messages,
     size_t cached_count, unsigned long cached_uidvalidity, MailMessage *messages,
     size_t capacity, size_t *message_count, unsigned long *uidvalidity,
-    char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext)
+    char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext, unsigned long cached_highestmodseq, unsigned long *highestmodseq)
 {
-    (void)cancel_requested; (void)cached_uidnext; if (uidnext) *uidnext = 0;
+    (void)cancel_requested; (void)cached_uidnext; (void)cached_highestmodseq;
+    if (uidnext) *uidnext = 0;
+    if (highestmodseq) *highestmodseq = 0;
     if (atomic_load(&sync_test_mode) == 2) {
         assert(capacity > 0);
         messages[0].uid = 999;
@@ -449,6 +451,7 @@ int main(void)
     char sidecar[sizeof(path) + 8];
     (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path); unlink(sidecar);
     (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path); unlink(sidecar);
+    (void)snprintf(sidecar, sizeof(sidecar), "%s.lock", path); unlink(sidecar);
     puts("TUI offline tests passed");
     return 0;
 }

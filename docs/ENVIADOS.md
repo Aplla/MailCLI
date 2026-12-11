@@ -9,6 +9,7 @@ Para um servidor que **não** salva cópias, configure uma pasta existente:
 
 ```sh
 mailcli folders pessoa@example.org
+mailcli sent-folder pessoa@example.org discover
 mailcli sent-folder pessoa@example.org set 'Sent Items'
 mailcli sent-folder pessoa@example.org show
 mailcli sent-folder pessoa@example.org clear
@@ -17,9 +18,13 @@ mailcli sent-folder pessoa@example.org clear
 A preferência é por conta, fica no SQLite e vale para CLI, TUI, respostas,
 encaminhamentos, rascunhos e agendamentos. Na TUI, altere a preferência pela CLI
 antes de iniciar o envio; tarefas já iniciadas mantêm sua configuração. `clear`
-restaura o comportamento padrão. Não há descoberta automática de SPECIAL-USE,
-criação automática da pasta ou conversão automática de nomes Unicode para
-modified UTF-7; use o nome de mailbox aceito pelo servidor/listagem IMAP.
+restaura o comportamento padrão. `discover` consulta as pastas IMAP com
+`SPECIAL-USE` e salva a primeira pasta anunciada com `\\Sent`. Se o servidor não
+aceitar a extensão, o MailCLI tenta uma listagem IMAP padrão e informa que não
+encontrou a pasta quando os atributos especiais não estão disponíveis. O
+comando não cria pastas. Mailboxes Unicode listados pelo servidor são decodificados
+de modified UTF-7 para apresentação e preferência; nomes Unicode configurados
+manualmente são codificados ao enviar comandos IMAP.
 
 Com a preferência habilitada, a mesma mensagem MIME aceita pelo SMTP (incluindo
 anexos) é enviada por IMAP APPEND à pasta configurada. O transporte usa libcurl,

@@ -94,3 +94,18 @@ int mail_application_list_mailboxes(const Account *account, const char *username
     return network_imap_list_mailboxes_cancelable(account, username, secret,
         oauth2, mailboxes, capacity, count, error, error_size, cancel_requested);
 }
+
+int mail_application_discover_sent_mailbox(const Account *account, const char *username,
+                                    const char *secret, int oauth2, char mailbox[256],
+                                    char *error, size_t error_size)
+{
+    if (error != NULL && error_size > 0) error[0] = '\0';
+    if (mailbox != NULL) mailbox[0] = '\0';
+    if (account == NULL || username == NULL || username[0] == '\0' ||
+        secret == NULL || secret[0] == '\0' || mailbox == NULL) {
+        set_error(error, error_size, "Invalid Sent folder discovery request.");
+        return -1;
+    }
+    return network_imap_find_sent_mailbox(account, username, secret, oauth2,
+        mailbox, error, error_size);
+}

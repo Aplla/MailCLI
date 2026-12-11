@@ -244,14 +244,33 @@ static int parse_imap_search_uids(const MailBuffer *response, unsigned long *uid
     return 0;
 }
 
-int network_imap_sync_checkpoint(const Account *account, const char *username,
+static int imap_has_capability(const char *response, const char *capability)
+{
+    const char *cursor = response;
+    size_t length = strlen(capability);
+    while (cursor && *cursor) {
+        cursor = strcasestr(cursor, capability);
+        if (cursor == NULL) return 0;
+        int left_boundary = cursor == response || cursor[-1] == ' ' || cursor[-1] == '\t' ||
+            cursor[-1] == '\r' || cursor[-1] == '\n';
+        int right_boundary = cursor[length] == '\0' || cursor[length] == ' ' ||
+            cursor[length] == '\t' || cursor[length] == '\r' || cursor[length] == '\n';
+        if (left_boundary && right_boundary) return 1;
+        cursor += length;
+    }
+    return 0;
+}
+
+int network_imap_sync_checkpoint_modseq(const Account *account, const char *username,
                               const char *secret,
                               int oauth2, const char *mailbox, const MailMessage *cached_messages,
                               size_t cached_count, unsigned long cached_uidvalidity,
                               MailMessage *messages, size_t capacity,
                               size_t *message_count, unsigned long *uidvalidity,
                               char *error, size_t error_size,
-                              atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext)
+                              atomic_bool *cancel_requested, unsigned long cached_uidnext,
+                              unsigned long *uidnext, unsigned long cached_highestmodseq,
+                              unsigned long *highestmodseq)
 {
     unsigned long uids[MAILCLI_INBOX_LIMIT];
     int uid_categories[MAILCLI_INBOX_LIMIT];
@@ -274,6 +293,7 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
     CURLcode result;
     int failure_status = MAIL_SYNC_ERROR;
     if (uidnext) *uidnext = 0;
+    if (highestmodseq) *highestmodseq = 0;
     if (message_count) *message_count = 0;
     if (uidvalidity) *uidvalidity = 0;
     if (error && error_size) error[0] = '\0';
@@ -301,15 +321,39 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
         account->imap_host, account->imap_port);
     if (root_length < 0 || (size_t)root_length >= sizeof(url)) goto fail;
     (void)curl_easy_setopt(curl, CURLOPT_URL, url);
-    char status_command[512];
+    int condstore_supported = 0;
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "CAPABILITY") == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) == CURLE_OK &&
+        curl_easy_perform(curl) == CURLE_OK && !response.failed && response.data != NULL)
+        condstore_supported = imap_has_capability(response.data, "CONDSTORE") ||
+            imap_has_capability(response.data, "QRESYNC");
+    free(response.data);
+    response = (MailBuffer){0};
+    char status_command[1024], encoded_status_mailbox[768];
     if (strchr(mailbox, '"') != NULL || strchr(mailbox, '\\') != NULL ||
-        snprintf(status_command, sizeof(status_command), "STATUS \"%s\" (UIDVALIDITY UIDNEXT)", mailbox) >= (int)sizeof(status_command)) {
+        strchr(mailbox, '\r') != NULL || strchr(mailbox, '\n') != NULL ||
+        network_imap_mailbox_encode_utf7(mailbox, encoded_status_mailbox,
+            sizeof(encoded_status_mailbox)) != 0 ||
+        snprintf(status_command, sizeof(status_command),
+            condstore_supported
+                ? "STATUS \"%s\" (UIDVALIDITY UIDNEXT HIGHESTMODSEQ)"
+                : "STATUS \"%s\" (UIDVALIDITY UIDNEXT)", encoded_status_mailbox) >= (int)sizeof(status_command)) {
         if (error && error_size) (void)snprintf(error, error_size, "Nome de pasta IMAP não aceito.");
         goto fail;
     }
     (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, status_command);
     (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     result = curl_easy_perform(curl);
+    if (condstore_supported && (result != CURLE_OK || response.failed ||
+        response.data == NULL || strcasestr(response.data, "UIDVALIDITY ") == NULL)) {
+        free(response.data);
+        response = (MailBuffer){0};
+        condstore_supported = 0;
+        (void)snprintf(status_command, sizeof(status_command),
+            "STATUS \"%s\" (UIDVALIDITY UIDNEXT)", encoded_status_mailbox);
+        (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, status_command);
+        result = curl_easy_perform(curl);
+    }
     if (cancel_requested != NULL && atomic_load(cancel_requested)) {
         if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
         goto fail;
@@ -341,6 +385,20 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
         parsed_next = strtoul(next_field, &end, 10);
         if (end == next_field || errno == ERANGE || parsed_next == 0 || parsed_next > UINT32_MAX ||
             (*end != ')' && *end != ' ' && *end != '\r' && *end != '\n')) goto fail;
+    }
+    unsigned long parsed_highestmodseq = 0;
+    if (condstore_supported) {
+        char *modseq_field = strcasestr(response.data, "HIGHESTMODSEQ ");
+        if (modseq_field != NULL) {
+            modseq_field += strlen("HIGHESTMODSEQ ");
+            char *end = NULL;
+            errno = 0;
+            unsigned long long value = strtoull(modseq_field, &end, 10);
+            if (end != modseq_field && errno != ERANGE && value > 0 && value <= INT64_MAX &&
+                (*end == ')' || *end == ' ' || *end == '\r' || *end == '\n'))
+                parsed_highestmodseq = (unsigned long)value;
+            else condstore_supported = 0;
+        } else condstore_supported = 0;
     }
     *uidvalidity = parsed_validity;
     free(response.data);
@@ -443,6 +501,7 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
     if (uid_count == 0) {
         curl_easy_cleanup(curl);
         if (uidnext) *uidnext = parsed_next;
+        if (highestmodseq) *highestmodseq = parsed_highestmodseq;
         return 0;
     }
     failure_status = MAIL_SYNC_INCOMPLETE;
@@ -471,8 +530,15 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
         }
         if (uid_set_length > 0) {
             char flags_command[4200];
-            int written = snprintf(flags_command, sizeof(flags_command),
-                "UID FETCH %s (UID FLAGS)", uid_set);
+            int changed_since_fetch = condstore_supported && cached_uidvalidity == parsed_validity &&
+                cached_highestmodseq > 0 && cached_highestmodseq <= parsed_highestmodseq;
+            int written = changed_since_fetch
+                ? snprintf(flags_command, sizeof(flags_command),
+                    "UID FETCH %s (UID FLAGS MODSEQ) (CHANGEDSINCE %lu)",
+                    uid_set, cached_highestmodseq)
+                : snprintf(flags_command, sizeof(flags_command),
+                    condstore_supported ? "UID FETCH %s (UID FLAGS MODSEQ)" :
+                        "UID FETCH %s (UID FLAGS)", uid_set);
             if (written < 0 || (size_t)written >= sizeof(flags_command) ||
                 configure_mail_transfer(curl, account, username, secret, oauth2,
                     mailbox, url, sizeof(url), error, error_size) != 0 ||
@@ -485,6 +551,20 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
                 curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_response) != CURLE_OK ||
                 curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL) != CURLE_OK) goto fail;
             result = curl_easy_perform(curl);
+            if (result != CURLE_OK && changed_since_fetch) {
+                if (operation_cancelled(cancel_requested, error, error_size)) goto fail;
+                free(response.data);
+                response = (MailBuffer){0};
+                changed_since_fetch = 0;
+                (void)snprintf(flags_command, sizeof(flags_command),
+                    "UID FETCH %s (UID FLAGS)", uid_set);
+                if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, flags_command) != CURLE_OK ||
+                    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_mail) != CURLE_OK ||
+                    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response) != CURLE_OK ||
+                    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_response) != CURLE_OK ||
+                    curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL) != CURLE_OK) goto fail;
+                result = curl_easy_perform(curl);
+            }
             if (cancel_requested != NULL && atomic_load(cancel_requested)) {
                 if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
                 goto fail;
@@ -505,7 +585,9 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
                     line_buffer[line_length] = '\0';
                     unsigned long uid = 0;
                     int is_read = 0, is_starred = 0;
-                    if (network_parse_imap_fetch_flags(line_buffer, &uid, &is_read, &is_starred) == 1) {
+                    int parsed_flags = network_parse_imap_fetch_flags(line_buffer,
+                        &uid, &is_read, &is_starred);
+                    if (parsed_flags == 1) {
                         for (size_t j = 0; j < cached_count; ++j) {
                             if (cached_messages[j].uid != uid) continue;
                             cached_read[j] = (unsigned char)is_read;
@@ -514,11 +596,36 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
                             break;
                         }
                     }
+                    char *modseq = strcasestr(line_buffer, "MODSEQ (");
+                    if (changed_since_fetch && parsed_flags == 1 && modseq == NULL) {
+                        if (error && error_size) (void)snprintf(error, error_size,
+                            "Resposta IMAP CONDSTORE sem MODSEQ; cache anterior preservado.");
+                        goto fail;
+                    }
+                    if (modseq != NULL) {
+                        if (parsed_flags != 1) {
+                            if (error && error_size) (void)snprintf(error, error_size,
+                                "Resposta IMAP CONDSTORE inválida; cache anterior preservado.");
+                            goto fail;
+                        }
+                        modseq += strlen("MODSEQ (");
+                        char *end = NULL;
+                        errno = 0;
+                        unsigned long long value = strtoull(modseq, &end, 10);
+                        if (end == modseq || errno == ERANGE || value > INT64_MAX ||
+                            (*end != ')' && *end != ' ' && *end != '\t')) {
+                            if (error && error_size) (void)snprintf(error, error_size,
+                                "Resposta IMAP MODSEQ inválida; cache anterior preservado.");
+                            goto fail;
+                        }
+                        if (value > parsed_highestmodseq)
+                            parsed_highestmodseq = (unsigned long)value;
+                    }
                 }
                 line = *line_end ? line_end + 1 : line_end;
             }
             for (size_t j = 0; j < cached_count; ++j) {
-                if (cached_flags_requested[j] && !cached_flags_valid[j]) {
+                if (cached_flags_requested[j] && !cached_flags_valid[j] && !changed_since_fetch) {
                     if (error && error_size) (void)snprintf(error, error_size,
                         "Resposta IMAP FLAGS incompleta para UID %lu.", cached_messages[j].uid);
                     goto fail;
@@ -659,6 +766,7 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
     curl_multi_cleanup(multi);
     curl_easy_cleanup(curl);
     if (uidnext) *uidnext = parsed_next;
+    if (highestmodseq) *highestmodseq = parsed_highestmodseq;
     return 0;
 fail:
     for (size_t index = 0; index < MAILCLI_INBOX_LIMIT; index++) {
@@ -677,6 +785,21 @@ fail:
         (void)snprintf(error, error_size, "Não foi possível concluir a sincronização IMAP; cache anterior preservado.");
     return failure_status;
 }
+int network_imap_sync_checkpoint(const Account *account, const char *username,
+                              const char *secret, int oauth2, const char *mailbox,
+                              const MailMessage *cached_messages, size_t cached_count,
+                              unsigned long cached_uidvalidity, MailMessage *messages,
+                              size_t capacity, size_t *message_count, unsigned long *uidvalidity,
+                              char *error, size_t error_size, atomic_bool *cancel_requested,
+                              unsigned long cached_uidnext, unsigned long *uidnext)
+{
+    unsigned long highestmodseq = 0;
+    return network_imap_sync_checkpoint_modseq(account, username, secret, oauth2, mailbox,
+        cached_messages, cached_count, cached_uidvalidity, messages, capacity,
+        message_count, uidvalidity, error, error_size, cancel_requested, cached_uidnext,
+        uidnext, 0, &highestmodseq);
+}
+
 int network_imap_fetch_mailbox_cached_cancelable(const Account *account, const char *username,
                               const char *secret,
                               int oauth2, const char *mailbox, const MailMessage *cached_messages,
@@ -994,52 +1117,186 @@ int network_imap_fetch_recent_cached(const Account *account, const char *usernam
         message_count, uidvalidity, error, error_size);
 }
 
+static void list_skip_space(const char **cursor)
+{
+    while (**cursor == ' ' || **cursor == '\t') ++*cursor;
+}
+
+static int list_read_token(const char **cursor, char *output, size_t capacity)
+{
+    size_t used = 0;
+    list_skip_space(cursor);
+    if (**cursor == '"') {
+        ++*cursor;
+        while (**cursor && **cursor != '"') {
+            char value = **cursor;
+            if (value == '\\') {
+                ++*cursor;
+                if (**cursor == '\0') return -1;
+                value = **cursor;
+            }
+            if (used + 1 >= capacity) return -1;
+            output[used++] = value;
+            ++*cursor;
+        }
+        if (**cursor != '"') return -1;
+        ++*cursor;
+    } else {
+        while (**cursor && **cursor != ' ' && **cursor != '\t' && **cursor != '\r' && **cursor != '\n') {
+            if (**cursor == '{' || used + 1 >= capacity) return -1;
+            output[used++] = **cursor;
+            ++*cursor;
+        }
+        if (used == 0) return -1;
+    }
+    output[used] = '\0';
+    return 0;
+}
+
+static int parse_list_mailbox(const char *line, char mailbox[256], int *is_sent)
+{
+    const char *cursor = line, *flags_start = NULL, *flags_end = NULL;
+    char delimiter[32], encoded[1024];
+    *is_sent = 0;
+    if (g_ascii_strncasecmp(cursor, "* LIST ", 7) != 0) return 0;
+    cursor += 7;
+    list_skip_space(&cursor);
+    if (*cursor == '(') {
+        flags_start = ++cursor;
+        flags_end = strchr(cursor, ')');
+        if (flags_end == NULL) return -1;
+        const char *flag = flags_start;
+        while (flag < flags_end) {
+            while (flag < flags_end && (*flag == ' ' || *flag == '\t')) ++flag;
+            const char *end = flag;
+            while (end < flags_end && *end != ' ' && *end != '\t') ++end;
+            if ((size_t)(end - flag) == 5 && g_ascii_strncasecmp(flag, "\\Sent", 5) == 0)
+                *is_sent = 1;
+            flag = end;
+        }
+        cursor = flags_end + 1;
+    } else {
+        /* RFC 3501 LIST always starts with a flag list, including (). */
+        return -1;
+    }
+    if (list_read_token(&cursor, delimiter, sizeof(delimiter)) != 0 ||
+        list_read_token(&cursor, encoded, sizeof(encoded)) != 0 ||
+        network_imap_mailbox_decode_utf7(encoded, mailbox, 256) != 0) return -1;
+    return 1;
+}
+
+static int imap_list_request(const Account *account, const char *username,
+    const char *secret, int oauth2, const char *command, MailBuffer *response,
+    char *error, size_t error_size, atomic_bool *cancel_requested)
+{
+    CURL *curl = curl_easy_init();
+    CURLcode result;
+    char url[512];
+    if (curl == NULL) return -1;
+    response->limit = MAIL_IMAP_RESPONSE_LIMIT;
+    if (configure_mail_transfer(curl, account, username, secret, oauth2, "INBOX",
+            url, sizeof(url), error, error_size) != 0 ||
+        configure_curl_cancellation(curl, cancel_requested) != 0 ||
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, command) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, response) != CURLE_OK) {
+        curl_easy_cleanup(curl);
+        return -1;
+    }
+    result = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+    if (operation_cancelled(cancel_requested, error, error_size) ||
+        result != CURLE_OK || response->failed || response->data == NULL) return -1;
+    return 0;
+}
+
+static int parse_mailbox_list(const MailBuffer *response, char mailboxes[][256],
+    size_t capacity, size_t *count, char sent_mailbox[256])
+{
+    const char *line = response->data;
+    *count = 0;
+    if (sent_mailbox) sent_mailbox[0] = '\0';
+    while (line && *line) {
+        const char *end = strchr(line, '\n');
+        size_t length = end ? (size_t)(end - line) : strlen(line);
+        if (length > 2048) return -1;
+        char buffer[2049], mailbox[256];
+        memcpy(buffer, line, length);
+        buffer[length] = '\0';
+        if (length && buffer[length - 1] == '\r') buffer[length - 1] = '\0';
+        int sent = 0;
+        int parsed = parse_list_mailbox(buffer, mailbox, &sent);
+        if (parsed < 0) return -1;
+        if (parsed > 0) {
+            if (*count == capacity) return -1;
+            (void)snprintf(mailboxes[*count], 256, "%s", mailbox);
+            ++*count;
+            if (sent_mailbox && sent && sent_mailbox[0] == '\0')
+                (void)snprintf(sent_mailbox, 256, "%s", mailbox);
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+static int imap_list_mailboxes_internal(const Account *account, const char *username,
+    const char *secret, int oauth2, char mailboxes[][256], size_t capacity,
+    size_t *count, char sent_mailbox[256], char *error, size_t error_size,
+    atomic_bool *cancel_requested, int discover_sent)
+{
+    MailBuffer response = {0};
+    const char *command = discover_sent ? "LIST (SPECIAL-USE) \"\" \"*\"" : "LIST \"\" \"*\"";
+    if (count) *count = 0;
+    if (error && error_size) error[0] = '\0';
+    if (sent_mailbox) sent_mailbox[0] = '\0';
+    if (!account || !mailboxes || capacity == 0 || !count || !network_initialize()) return -1;
+    int request_result = imap_list_request(account, username, secret, oauth2, command, &response,
+        error, error_size, cancel_requested);
+    int result = request_result;
+    int retry_basic_list = request_result != 0;
+    if (result == 0) {
+        result = parse_mailbox_list(&response, mailboxes, capacity, count, sent_mailbox);
+        retry_basic_list = discover_sent && result == 0 && sent_mailbox[0] == '\0';
+    }
+    if (retry_basic_list &&
+        !(cancel_requested && atomic_load(cancel_requested))) {
+        free(response.data);
+        response = (MailBuffer){0};
+        *count = 0;
+        if (sent_mailbox) sent_mailbox[0] = '\0';
+        if (error && error_size) error[0] = '\0';
+        result = imap_list_request(account, username, secret, oauth2,
+            "LIST \"\" \"*\"", &response, error, error_size, cancel_requested);
+        if (result == 0) result = parse_mailbox_list(&response, mailboxes, capacity,
+            count, sent_mailbox);
+    }
+    free(response.data);
+    if (result != 0 || *count == 0 || (discover_sent && sent_mailbox[0] == '\0')) {
+        if (error && error_size && !error[0])
+            (void)snprintf(error, error_size, discover_sent
+                ? "O servidor não informou uma pasta com o atributo SPECIAL-USE \\Sent."
+                : "Não foi possível listar as pastas IMAP.");
+        return -1;
+    }
+    return 0;
+}
+
 int network_imap_list_mailboxes_cancelable(const Account *account, const char *username,
                                 const char *secret, int oauth2, char mailboxes[][256],
                                 size_t capacity, size_t *count, char *error,
                                 size_t error_size, atomic_bool *cancel_requested)
 {
-    CURL *curl = NULL;
-    MailBuffer response = {0};
-    char url[512];
-    if (count) *count = 0;
-    if (error && error_size) error[0] = '\0';
-    if (!account || !mailboxes || capacity == 0 || !count) return -1;
-    if (!network_initialize()) return -1;
-    curl = curl_easy_init();
-    if (!curl) { return -1; }
-    if (configure_mail_transfer(curl, account, username, secret, oauth2, "INBOX",
-            url, sizeof(url), error, error_size) != 0) goto list_fail;
-    if (configure_curl_cancellation(curl, cancel_requested) != 0) goto list_fail;
-    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "LIST \"\" \"*\"") != CURLE_OK ||
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
-        curl_easy_perform(curl) != CURLE_OK || response.failed || !response.data) goto list_fail;
-    char *line = response.data;
-    while (*line && *count < capacity) {
-        char *end = strchr(line, '\n');
-        if (end) *end = '\0';
-        char *first = strchr(line, '"');
-        char *last = strrchr(line, '"');
-        if (first && last && last > first) {
-            first++;
-            size_t n = (size_t)(last - first);
-            if (n > 0 && n < sizeof(mailboxes[0])) {
-                memcpy(mailboxes[*count], first, n);
-                mailboxes[*count][n] = '\0';
-                (*count)++;
-            }
-        }
-        if (!end) break;
-        line = end + 1;
-    }
-    free(response.data);
-    curl_easy_cleanup(curl);
-    return *count ? 0 : -1;
-list_fail:
-    if (error && error_size && !error[0]) (void)snprintf(error, error_size, "Não foi possível listar as pastas IMAP.");
-    free(response.data);
-    curl_easy_cleanup(curl);
-    return -1;
+    return imap_list_mailboxes_internal(account, username, secret, oauth2, mailboxes,
+        capacity, count, NULL, error, error_size, cancel_requested, 0);
+}
+
+int network_imap_find_sent_mailbox(const Account *account, const char *username,
+                                const char *secret, int oauth2, char mailbox[256],
+                                char *error, size_t error_size)
+{
+    char mailboxes[128][256];
+    size_t count = 0;
+    return imap_list_mailboxes_internal(account, username, secret, oauth2, mailboxes,
+        128, &count, mailbox, error, error_size, NULL, 1);
 }
 
 int network_imap_list_mailboxes(const Account *account, const char *username, const char *secret,

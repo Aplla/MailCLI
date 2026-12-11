@@ -30,6 +30,7 @@ typedef struct {
     int starttls, oauth2, oauth_scenario;
     unsigned long uidnext, validity, missing_uid;
     atomic_int discoveries, headers;
+    atomic_int condstore_fetches, ordinary_flag_fetches;
     int listener;
     int port;
     TestProtocol protocol;
@@ -66,6 +67,7 @@ typedef struct {
 static int loopback_unavailable;
 static int next_stall_after_greeting;
 static int next_malformed_reply_after_greeting;
+static int next_batch_mode;
 
 void network_test_buffer_configure(size_t budget, size_t allocations_left);
 void network_test_buffer_metrics(size_t *live, size_t *peak);
@@ -160,7 +162,10 @@ static void imap_serve(SSL *ssl, TestServer *server)
                 (void)ssl_write_all(ssl, "malformed capability response\r\n");
                 return;
             }
-            if (ssl_write_all(ssl, "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 LOGIN\r\n") != 0) return;
+            const char *capabilities = (server->sync_mode >= 6 && server->sync_mode <= 8)
+                ? "* CAPABILITY IMAP4rev1 CONDSTORE AUTH=PLAIN AUTH=XOAUTH2 LOGIN\r\n"
+                : "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 LOGIN\r\n";
+            if (ssl_write_all(ssl, capabilities) != 0) return;
             char response[96];
             (void)snprintf(response, sizeof(response), "%s OK capability complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
@@ -221,6 +226,51 @@ static void imap_serve(SSL *ssl, TestServer *server)
             /* libcurl terminates the APPEND command after the counted literal. */
             if (ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
             (void)snprintf(response, sizeof(response), "%s OK [APPENDUID 4242 42] stored\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode >= 6 && server->sync_mode <= 8 &&
+                   strstr(line, "STATUS ") != NULL && strstr(line, "HIGHESTMODSEQ") != NULL) {
+            char response[128];
+            if (server->sync_mode == 7)
+                (void)snprintf(response, sizeof(response), "%s BAD HIGHESTMODSEQ unsupported\r\n", tag);
+            else
+                (void)snprintf(response, sizeof(response),
+                    "* STATUS \"INBOX\" (UIDVALIDITY 4242 UIDNEXT 11 HIGHESTMODSEQ 20)\r\n%s OK status complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode == 8 && strstr(line, "UID FETCH ") != NULL &&
+                   strstr(line, "CHANGEDSINCE") != NULL) {
+            atomic_fetch_add(&server->condstore_fetches, 1);
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s NO CHANGEDSINCE unsupported\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if ((server->sync_mode >= 6 && server->sync_mode <= 8) &&
+                   strstr(line, "UID FETCH ") != NULL && strstr(line, "CHANGEDSINCE") != NULL) {
+            atomic_fetch_add(&server->condstore_fetches, 1);
+            char response[160];
+            (void)snprintf(response, sizeof(response),
+                "* 1 FETCH (UID 10 FLAGS (\\Seen \\Flagged) MODSEQ (22))\r\n%s OK changed flags complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if ((server->sync_mode >= 6 && server->sync_mode <= 8) &&
+                   strstr(line, "UID FETCH ") != NULL && strstr(line, "(UID FLAGS") != NULL) {
+            atomic_fetch_add(&server->ordinary_flag_fetches, 1);
+            char response[160];
+            (void)snprintf(response, sizeof(response),
+                "* 1 FETCH (UID 10 FLAGS (\\Seen \\Flagged))\r\n%s OK flags complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode == 4 && strstr(line, "LIST (SPECIAL-USE)") != NULL) {
+            char response[192];
+            (void)snprintf(response, sizeof(response),
+                "* LIST (\\HasNoChildren \\Sent) \"/\" \"Archive/&U,BTFw-\"\r\n"
+                "%s OK special-use list complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode == 5 && strstr(line, "LIST (SPECIAL-USE)") != NULL) {
+            char response[96];
+            (void)snprintf(response, sizeof(response), "%s BAD SPECIAL-USE unsupported\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (server->sync_mode == 5 && strstr(line, "LIST \"\" \"*\"") != NULL) {
+            char response[160];
+            (void)snprintf(response, sizeof(response),
+                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n"
+                "%s OK basic list complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "STATUS ") != NULL) {
             char response[256];
@@ -306,7 +356,7 @@ static void imap_serve(SSL *ssl, TestServer *server)
             } while (*cursor);
             (void)snprintf(response, sizeof(response), "%s OK flags complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
-        } else if (server->sync_mode && strstr(line, "UID SEARCH UNDELETED") != NULL) {
+        } else if (server->sync_mode && strstr(line, "UID SEARCH") != NULL) {
             char response[96];
             (void)snprintf(response, sizeof(response), "* SEARCH 10\r\n%s OK search complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
@@ -636,6 +686,9 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
     next_malformed_reply_after_greeting = 0;
     server->malformed_greeting = malformed_greeting;
     server->sync_mode = sync_mode;
+    server->batch_mode = server->batch_mode || next_batch_mode;
+    next_batch_mode = 0;
+    atomic_init(&server->stop, 0);
     server->remote_read = remote_read;
     server->remote_starred = remote_starred;
     server->oversized_flags = oversized_flags;
@@ -831,6 +884,74 @@ static void run_sync_flags_case(int remote_read, int remote_starred,
     assert(result == 0 && count == 1 && uidvalidity == 4242);
     assert(messages[0].uid == 10);
     assert(messages[0].is_read == remote_read && messages[0].is_starred == remote_starred);
+}
+
+static void run_sent_mailbox_discovery_case(int unsupported,
+        const char *certificate_path, const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, unsupported ? 5 : 4, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    char mailbox[256] = {0}, error[256] = {0};
+    int result = network_imap_find_sent_mailbox(&account, "test-user", "test-password",
+        0, mailbox, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    if (unsupported) {
+        assert(result != 0 && mailbox[0] == '\0');
+        assert(strstr(error, "SPECIAL-USE") != NULL);
+    } else {
+        assert(result == 0);
+        assert(strcmp(mailbox, "Archive/台北") == 0);
+    }
+}
+
+static void run_condstore_sync_case(int scenario,
+        const char *certificate_path, const char *key_path)
+{
+    TestServer server = {0};
+    pthread_t thread;
+    next_batch_mode = 1;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, scenario == 1 ? 7 : scenario == 2 ? 8 : 6,
+            0, 0, 0, certificate_path, key_path, &thread) != 0) return;
+    server.uidnext = 11;
+    server.search_total = 10;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS,
+        certificate_path, ""};
+    MailMessage cached[1] = {{0}}, messages[1] = {{0}};
+    cached[0].uid = 10;
+    size_t count = 0;
+    unsigned long validity = 0, uidnext = 0, highestmodseq = 0;
+    char error[256] = {0};
+    int result = network_imap_sync_checkpoint_modseq(&account, "test-user", "test-password",
+        0, "INBOX", cached, 1, 4242, messages, 1, &count, &validity,
+        error, sizeof(error), NULL, 11, &uidnext, 18, &highestmodseq);
+    atomic_store(&server.stop, 1);
+    assert(pthread_join(thread, NULL) == 0);
+    if (result != 0 || count != 1 || validity != 4242 || uidnext != 11)
+        fprintf(stderr, "CONDSTORE sync scenario=%d result=%d count=%zu validity=%lu uidnext=%lu modseq=%lu error=%s\n",
+            scenario, result, count, validity, uidnext, highestmodseq, error);
+    assert(result == 0 && count == 1 && validity == 4242 && uidnext == 11);
+    assert(messages[0].is_read && messages[0].is_starred);
+    if (scenario == 1) {
+        assert(highestmodseq == 0);
+        assert(atomic_load(&server.condstore_fetches) == 0);
+        assert(atomic_load(&server.ordinary_flag_fetches) == 1);
+    } else if (scenario == 0) {
+        assert(highestmodseq == 22);
+        assert(atomic_load(&server.condstore_fetches) == 1);
+        assert(atomic_load(&server.ordinary_flag_fetches) == 0);
+    } else {
+        assert(highestmodseq == 20);
+        assert(atomic_load(&server.condstore_fetches) == 1);
+        assert(atomic_load(&server.ordinary_flag_fetches) == 1);
+    }
 }
 
 static void run_oversized_flags_response_case(const char *certificate_path,
@@ -1279,6 +1400,11 @@ int main(void)
     run_sync_flags_case(1, 1, certificate_path, key_path);
     run_sync_flags_case(0, 0, certificate_path, key_path);
     run_sync_flags_case(1, 0, certificate_path, key_path);
+    run_sent_mailbox_discovery_case(0, certificate_path, key_path);
+    run_sent_mailbox_discovery_case(1, certificate_path, key_path);
+    run_condstore_sync_case(0, certificate_path, key_path);
+    run_condstore_sync_case(1, certificate_path, key_path);
+    run_condstore_sync_case(2, certificate_path, key_path);
     run_oversized_flags_response_case(certificate_path, key_path);
     run_batch_case(1, BATCH_OK, 0, 9, 0, certificate_path, key_path);
     run_batch_case(1, BATCH_OK, 9, 3, 0, certificate_path, key_path);

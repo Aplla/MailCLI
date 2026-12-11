@@ -31,7 +31,8 @@ with tempfile.TemporaryDirectory(prefix="mailcli-dist-") as temporary:
             names = {"/".join(Path(m.name).parts[1:]) for m in members}
             assert not any(name.startswith((".git/", "build/")) for name in names)
             if kind == "source":
-                assert {"Makefile", "include/version.h", "src/main.c", "scripts/package.py"} <= names
+                assert {"Makefile", "include/version.h", "src/main.c", "scripts/package.py",
+                        "scripts/package_deb.py", "packaging/arch/PKGBUILD"} <= names
                 # Members above were validated as regular files with safe paths.
                 destination = root / "source-tree"
                 destination.mkdir()

@@ -32,7 +32,7 @@ static int authorize(void *unused, int action, const char *arg1, const char *arg
 {
     (void)unused; (void)database; (void)trigger;
     if (action == SQLITE_PRAGMA && arg1 && arg2 && strcmp(arg1, "user_version") == 0 &&
-        strcmp(arg2, "13") == 0) {
+        strcmp(arg2, "15") == 0) {
         if (migration_action == 2) _exit(73);
         return SQLITE_DENY;
     }
@@ -54,7 +54,8 @@ void test_storage_failures(void)
         MAIL_SECURITY_IMPLICIT_TLS, "", ""};
     assert(storage_account_add(db, &account) == 0);
     MailMessage first = {.uid = 10, .category = MAIL_CATEGORY_PRIMARY};
-    assert(storage_messages_save_checkpoint(db, account.email, "INBOX", 42, &first, 1, 11) == 0);
+    assert(storage_messages_save_checkpoint_modseq(db, account.email, "INBOX", 42,
+        &first, 1, 11, 22) == 0);
     assert(storage_open(&other, path) == 0);
     sqlite3_busy_timeout(other, 1);
     assert(sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK);
@@ -63,7 +64,8 @@ void test_storage_failures(void)
     sqlite3_close(other);
     MailMessage output[2]; MailSnapshot snapshot;
     assert(mail_mailbox_load(db, account.email, "INBOX", output, 2, &snapshot) == 0);
-    assert(snapshot.uidnext == 11 && snapshot.uidvalidity == 42 && snapshot.count == 1);
+    assert(snapshot.uidnext == 11 && snapshot.highestmodseq == 22 &&
+        snapshot.uidvalidity == 42 && snapshot.count == 1);
     snapshot.status = MAIL_SYNC_INCOMPLETE;
     assert(mail_mailbox_publish(db, account.email, "INBOX", output, &snapshot) != 0);
     /* Real SQLITE_FULL from a disposable database with its page ceiling fixed. */
@@ -84,13 +86,13 @@ void test_storage_failures(void)
     pid_t child = fork(); assert(child >= 0);
     if (child == 0) {
         assert(storage_open(&db, path) == 0);
-        assert(sqlite3_exec(db, "BEGIN IMMEDIATE; DELETE FROM cached_messages; UPDATE mailbox_cache SET uidnext=999;", NULL, NULL, NULL) == SQLITE_OK);
+        assert(sqlite3_exec(db, "BEGIN IMMEDIATE; DELETE FROM cached_messages; UPDATE mailbox_cache SET uidnext=999,highestmodseq=888;", NULL, NULL, NULL) == SQLITE_OK);
         _exit(72);
     }
     int status; assert(waitpid(child, &status, 0) == child && WEXITSTATUS(status) == 72);
     assert(storage_open(&db, path) == 0);
     assert(mail_mailbox_load(db, account.email, "INBOX", output, 2, &snapshot) == 0);
-    assert(snapshot.uidnext == 11 && snapshot.count == 1); integrity(db);
+    assert(snapshot.uidnext == 11 && snapshot.highestmodseq == 22 && snapshot.count == 1); integrity(db);
     /* Build the immediately previous schema without relying on DROP COLUMN. */
     assert(sqlite3_exec(db, "PRAGMA foreign_keys=OFF; BEGIN;"
         "CREATE TABLE old_cache(account_id INTEGER NOT NULL,mailbox TEXT NOT NULL,uidvalidity INTEGER NOT NULL,synced_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(account_id,mailbox));"
@@ -108,13 +110,15 @@ void test_storage_failures(void)
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
         assert(WEXITSTATUS(status) == (mode == 2 ? 73 : 74));
         assert(sqlite3_open(path, &db) == SQLITE_OK);
+        storage_test_apply_key(db);
         assert(scalar(db, "PRAGMA user_version") == 12);
         assert(scalar(db, "SELECT count(*) FROM pragma_table_info('mailbox_cache') WHERE name='uidnext'") == 0);
         integrity(db); sqlite3_close(db);
     }
-    assert(storage_open(&db, path) == 0 && scalar(db, "PRAGMA user_version") == 13);
+    assert(storage_open(&db, path) == 0 && scalar(db, "PRAGMA user_version") == 15);
     assert(mail_mailbox_load(db, account.email, "INBOX", output, 2, &snapshot) == 0);
-    assert(snapshot.uidnext == 0 && snapshot.count == 1); integrity(db);
+    assert(snapshot.uidnext == 0 && snapshot.highestmodseq == 0 && snapshot.count == 1); integrity(db);
     sqlite3_close(db); unlink(path);
+    char lock_path[sizeof(path) + 8]; (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path); unlink(lock_path);
     puts("Storage contention, SQLITE_FULL, interrupted writes/migrations and checkpoint recovery passed");
 }

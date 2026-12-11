@@ -108,6 +108,11 @@ int network_imap_list_mailboxes_cancelable(const Account *account, const char *u
                                 const char *secret, int oauth2, char mailboxes[][256],
                                 size_t capacity, size_t *count, char *error,
                                 size_t error_size, atomic_bool *cancel_requested);
+int network_imap_find_sent_mailbox(const Account *account, const char *username,
+                                const char *secret, int oauth2, char mailbox[256],
+                                char *error, size_t error_size);
+int network_imap_mailbox_encode_utf7(const char *utf8, char *output, size_t capacity);
+int network_imap_mailbox_decode_utf7(const char *modified_utf7, char *output, size_t capacity);
 int network_imap_download_attachments(const Account *account, const char *username, const char *secret,
                                 int oauth2, const char *mailbox, unsigned long uid,
                                 const char *directory, char filenames[][256], size_t capacity,
@@ -165,5 +170,13 @@ int network_imap_sync_checkpoint(const Account *account, const char *username,
                               size_t *message_count, unsigned long *uidvalidity,
                               char *error, size_t error_size,
                               atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext);
+int network_imap_sync_checkpoint_modseq(const Account *account, const char *username,
+                              const char *secret, int oauth2, const char *mailbox,
+                              const MailMessage *cached_messages, size_t cached_count,
+                              unsigned long cached_uidvalidity, MailMessage *messages,
+                              size_t capacity, size_t *message_count, unsigned long *uidvalidity,
+                              char *error, size_t error_size, atomic_bool *cancel_requested,
+                              unsigned long cached_uidnext, unsigned long *uidnext,
+                              unsigned long cached_highestmodseq, unsigned long *highestmodseq);
 
 #endif

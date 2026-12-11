@@ -46,6 +46,9 @@ typedef struct {
 } Account;
 
 int storage_open(sqlite3 **db, const char *path);
+#ifdef MAILCLI_TESTING
+void storage_test_apply_key(sqlite3 *db);
+#endif
 int storage_account_add(sqlite3 *db, const Account *account);
 int storage_account_remove(sqlite3 *db, const char *email);
 int storage_account_set_ca_file(sqlite3 *db, const char *email, const char *ca_file);
@@ -67,6 +70,11 @@ int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const c
 int storage_messages_load_recent(sqlite3 *db, const char *email,
                                  MailMessage *messages, size_t capacity,
                                  size_t *message_count, unsigned long *uidvalidity);
+/* Search cached messages with an FTS5 phrase query. Results are scoped to the
+ * exact account and mailbox and ordered by relevance, then newest UID. */
+int storage_messages_search_local(sqlite3 *db, const char *email, const char *mailbox,
+                                  const char *query, MailMessage *messages,
+                                  size_t capacity, size_t *message_count);
 int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
                                          MailMessage *messages, size_t capacity,
                                          size_t *message_count, unsigned long *uidvalidity);
@@ -98,7 +106,13 @@ const char *storage_default_path(void);
  * disables incremental discovery (legacy cache or unsupported server). */
 int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
     unsigned long uidvalidity, const MailMessage *messages, size_t count, unsigned long uidnext);
+int storage_messages_save_checkpoint_modseq(sqlite3 *db, const char *email, const char *mailbox,
+    unsigned long uidvalidity, const MailMessage *messages, size_t count,
+    unsigned long uidnext, unsigned long highestmodseq);
 int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
     MailMessage *messages, size_t capacity, size_t *count, unsigned long *uidvalidity,
     unsigned long *uidnext);
+int storage_messages_load_checkpoint_modseq(sqlite3 *db, const char *email, const char *mailbox,
+    MailMessage *messages, size_t capacity, size_t *count, unsigned long *uidvalidity,
+    unsigned long *uidnext, unsigned long *highestmodseq);
 #endif

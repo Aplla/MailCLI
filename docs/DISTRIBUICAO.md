@@ -3,7 +3,7 @@
 ## Compilar e instalar separadamente
 
 Requisitos de compilação: Linux, GCC ou Clang com C17, GNU Make, pkg-config e
-headers/bibliotecas ncursesw, SQLite3, libcurl com IMAP/SMTP e TLS, GLib, json-c,
+headers/bibliotecas ncursesw, SQLCipher, libcurl com IMAP/SMTP e TLS, GLib, json-c,
 OpenSSL e libsecret. Python 3 é necessário apenas para empacotamento e seus testes.
 Um Secret Service acessível é necessário para persistir credenciais.
 
@@ -11,7 +11,7 @@ O README contém os pacotes Debian/Ubuntu. Em outras distribuições, instale os
 pacotes de desenvolvimento equivalentes e confira:
 
 ```sh
-pkg-config --modversion ncursesw sqlite3 libcurl glib-2.0 json-c libsecret-1 openssl
+pkg-config --modversion ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 openssl
 make
 make test
 make integration-test
@@ -36,7 +36,14 @@ arquivos instalados usando os mesmos valores; não remove contas ou cache.
 ```sh
 make dist       # build/dist/mailcli-VERSAO.tar.gz + SHA-256
 make package    # build/dist/mailcli-VERSAO-linux-ARQUITETURA.tar.gz + SHA-256
+make package-deb # pacote Debian local; requer dpkg-deb
 ```
+
+`packaging/arch/PKGBUILD` prepara um build Arch a partir da tag `v<versão>`. O
+`.deb` e o pacote Arch são artefatos locais; assinatura e publicação devem passar
+pelo processo de release após revisão e conferência do hash. O manifesto Debian
+declara as bibliotecas de runtime esperadas em Debian/Ubuntu; valide o pacote nas
+versões dessas distribuições que serão suportadas.
 
 O pacote fonte contém código, headers, fixtures, testes, documentos e ferramentas
 necessários para construir fora de um checkout Git. O manifesto limita diretórios
@@ -45,7 +52,7 @@ Não inclui `.git`, `build`, banco ou credenciais de execução.
 
 O pacote binário é um tarball com `bin/mailcli`, manual e documentação. Ele usa
 bibliotecas dinâmicas do ambiente em que foi compilado: **não é um binário universal
-para todas as distribuições**, nem um pacote `.deb`/`.rpm`. Confira dependências
+para todas as distribuições**. Confira dependências
 com `ldd bin/mailcli` no artefato de confiança ou compile o pacote fonte na
 distribuição de destino. Não foram adicionados repositórios de pacotes do sistema.
 

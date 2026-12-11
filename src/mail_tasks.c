@@ -64,12 +64,13 @@ void *inbox_sync_worker(void *context)
     MailMailboxRequest request = {&task->session.account, task->session.imap_username,
         task->session.secret, task->mailbox, task->session.oauth2, &task->cancel_requested};
     MailSnapshot previous = {.count = task->cached_count, .uidvalidity = task->cached_uidvalidity,
-        .uidnext = task->cached_uidnext}, result;
+        .uidnext = task->cached_uidnext, .highestmodseq = task->cached_highestmodseq}, result;
     task->result.status = mail_mailbox_sync(&request, task->cached_messages, &previous,
         task->result.messages, MAILCLI_INBOX_LIMIT, &result);
     task->result.count = result.count;
     task->result.uidvalidity = result.uidvalidity;
     task->result.uidnext = result.uidnext;
+    task->result.highestmodseq = result.highestmodseq;
     memcpy(task->result.error, result.error, sizeof(result.error));
     (void)pthread_mutex_lock(&task->mutex);
     task->done = 1;

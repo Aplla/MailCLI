@@ -13,10 +13,11 @@ int mail_mailbox_sync(const MailMailboxRequest *r, const MailMessage *cached,
     if (!result) return MAIL_SYNC_ERROR;
     *result = (MailSnapshot){.status = MAIL_SYNC_ERROR};
     if (!valid(r) || !previous || (previous->count && !cached)) return result->status;
-    result->status = network_imap_sync_checkpoint(r->account, r->username, r->secret,
+    result->status = network_imap_sync_checkpoint_modseq(r->account, r->username, r->secret,
         r->oauth2, r->mailbox, cached, previous->count, previous->uidvalidity, messages,
         capacity, &result->count, &result->uidvalidity, result->error, sizeof(result->error),
-        r->cancel, previous->uidnext, &result->uidnext);
+        r->cancel, previous->uidnext, &result->uidnext, previous->highestmodseq,
+        &result->highestmodseq);
     return result->status;
 }
 
@@ -44,8 +45,9 @@ int mail_mailbox_load(sqlite3 *db, const char *email, const char *mailbox,
 {
     if (!snapshot) return -1;
     *snapshot = (MailSnapshot){0};
-    snapshot->status = storage_messages_load_checkpoint(db, email, mailbox, messages, capacity,
-        &snapshot->count, &snapshot->uidvalidity, &snapshot->uidnext);
+    snapshot->status = storage_messages_load_checkpoint_modseq(db, email, mailbox, messages, capacity,
+        &snapshot->count, &snapshot->uidvalidity, &snapshot->uidnext,
+        &snapshot->highestmodseq);
     return snapshot->status;
 }
 
@@ -53,8 +55,8 @@ int mail_mailbox_publish(sqlite3 *db, const char *email, const char *mailbox,
     const MailMessage *messages, const MailSnapshot *snapshot)
 {
     if (!snapshot || snapshot->status != MAIL_SYNC_COMPLETE || !snapshot->uidvalidity) return -1;
-    return storage_messages_save_checkpoint(db, email, mailbox, snapshot->uidvalidity,
-        messages, snapshot->count, snapshot->uidnext);
+    return storage_messages_save_checkpoint_modseq(db, email, mailbox, snapshot->uidvalidity,
+        messages, snapshot->count, snapshot->uidnext, snapshot->highestmodseq);
 }
 
 int mail_mailbox_fallback(const MailMessage *cached, const MailSnapshot *previous,

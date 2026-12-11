@@ -14,6 +14,7 @@ typedef struct {
     size_t count;
     unsigned long uidvalidity;
     unsigned long uidnext;
+    unsigned long highestmodseq;
     char error[256];
     MailMessage messages[MAILCLI_INBOX_LIMIT];
 } InboxSyncResult;
@@ -32,6 +33,7 @@ typedef struct {
     size_t cached_count;
     unsigned long cached_uidvalidity;
     unsigned long cached_uidnext;
+    unsigned long cached_highestmodseq;
     InboxSyncResult result;
 } InboxSyncTask;
 

@@ -25,6 +25,20 @@ void test_network_imap_fetch_flags_parser(void)
         &uid, &is_read, &is_starred) == 0);
 }
 
+void test_network_imap_mailbox_utf7(void)
+{
+    char encoded[512], decoded[256];
+    const char *name = "INBOX/Enviados & São Paulo/東京 📧";
+    assert(network_imap_mailbox_encode_utf7(name, encoded, sizeof(encoded)) == 0);
+    assert(strstr(encoded, "&-") != NULL);
+    assert(network_imap_mailbox_decode_utf7(encoded, decoded, sizeof(decoded)) == 0);
+    assert(strcmp(decoded, name) == 0);
+    assert(network_imap_mailbox_decode_utf7("&U,BTFw-", decoded, sizeof(decoded)) == 0);
+    assert(strcmp(decoded, "台北") == 0);
+    assert(network_imap_mailbox_decode_utf7("&bad?-", decoded, sizeof(decoded)) != 0);
+    assert(network_imap_mailbox_encode_utf7(name, encoded, 2) != 0 && encoded[0] == '\0');
+}
+
 void test_network_apply_remote_flags(void)
 {
     MailMessage message = {.is_read = 0, .is_starred = 1};
