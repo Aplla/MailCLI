@@ -42,6 +42,8 @@ static _Thread_local OAuthOptions *operation;
 #ifdef MAILCLI_OAUTH_TESTING
 static _Thread_local const char *test_ca_file;
 static _Thread_local long test_http_timeout = 30;
+static _Thread_local const char *test_http_base;
+static _Thread_local int (*test_open_browser)(const char *);
 #endif
 
 static GCancellable *operation_cancellable(void)
@@ -124,6 +126,15 @@ static int http_post(const char *url, const char *body, HttpBuffer *out)
     if (oauth_cancelled()) goto done;
     HTTP_SETOPT(CURLOPT_NOPROGRESS, 0L);
     HTTP_SETOPT(CURLOPT_XFERINFOFUNCTION, oauth_transfer_progress);
+#ifdef MAILCLI_OAUTH_TESTING
+    char test_url[1024];
+    if (test_http_base) {
+        int n = snprintf(test_url, sizeof(test_url), "%s/%s", test_http_base,
+            strstr(url, "/devicecode") ? "devicecode" : "token");
+        if (n < 0 || (size_t)n >= sizeof(test_url)) goto done;
+        url = test_url;
+    }
+#endif
     HTTP_SETOPT(CURLOPT_URL, url);
     HTTP_SETOPT(CURLOPT_POST, 1L);
     HTTP_SETOPT(CURLOPT_POSTFIELDS, body);
@@ -444,6 +455,21 @@ static int read_confirmation_code(char *code, size_t capacity)
     return 0;
 }
 
+static pid_t open_authorization_browser(const char *url)
+{
+#ifdef MAILCLI_OAUTH_TESTING
+    if (test_open_browser) return test_open_browser(url) == 0 ? 0 : -1;
+#endif
+    pid_t child = fork();
+    if (child == 0) {
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (nullfd >= 0) { (void)dup2(nullfd, STDOUT_FILENO); (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
+        execlp("xdg-open", "xdg-open", url, (char *)NULL);
+        _exit(127);
+    }
+    return child;
+}
+
 static int yandex_code(const Account *a, const char *client_secret, char *access, size_t cap,
                        char *refresh, size_t rcap, char *error, size_t ecap)
 {
@@ -454,11 +480,7 @@ static int yandex_code(const Account *a, const char *client_secret, char *access
     if (!id || !scope) {curl_free(id);curl_free(scope);curl_easy_cleanup(c);return -1;}
     (void)snprintf(auth,sizeof(auth),"https://oauth.yandex.com/authorize?response_type=code&client_id=%s&scope=%s",id,scope);
     curl_free(id);curl_free(scope);
-    child=fork(); if (child==0) {
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) { (void)dup2(nullfd, STDOUT_FILENO); (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
-        execlp("xdg-open","xdg-open",auth,(char *)NULL);_exit(127);
-    }
+    child = open_authorization_browser(auth);
     if (child<0 || read_confirmation_code(code,sizeof(code))!=0) {set_error(error,ecap,"Não foi possível ler o código de confirmação Yandex.");goto done;}
     char *cid=form(c,a->oauth_client_id), *cd=form(c,code), *cs=form(c,client_secret);
     if (!cid||!cd||!cs) {curl_free(cid);curl_free(cd);curl_free(cs);goto done;}
@@ -521,11 +543,7 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
     }
     (void)snprintf(auth, sizeof(auth), "https://accounts.google.com/o/oauth2/v2/auth?client_id=%s&redirect_uri=%s&response_type=code&scope=%s&access_type=offline&prompt=consent&state=%s&code_challenge=%s&code_challenge_method=S256", id, red, scope, st, ch);
     curl_free(id);curl_free(red);curl_free(st);curl_free(ch);curl_free(scope);
-    child = fork(); if (child == 0) {
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (nullfd >= 0) { (void)dup2(nullfd, STDOUT_FILENO); (void)dup2(nullfd, STDERR_FILENO); close(nullfd); }
-        execlp("xdg-open", "xdg-open", auth, (char *)NULL); _exit(127);
-    }
+    child = open_authorization_browser(auth);
     if (child < 0) { set_error(error, ecap, "Não foi possível abrir o navegador (xdg-open)."); goto done; }
     oauth_notify("Aguardando autorização no navegador; Esc cancela.");
     if (oauth_wait(fd, 300000) <= 0) { set_error(error, ecap, "Tempo esgotado aguardando autorização OAuth."); goto done; }
@@ -769,6 +787,13 @@ int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
 }
 
 #ifdef MAILCLI_OAUTH_TESTING
+void oauth_test_services(const char *base, const char *ca, int (*browser)(const char *))
+{
+    test_http_base = base;
+    test_ca_file = ca;
+    test_open_browser = browser;
+}
+
 int oauth_test_post(const char *url, const char *ca, GCancellable *cancel, long timeout_seconds)
 {
     OAuthOptions options = {.cancellable = cancel};

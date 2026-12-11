@@ -77,6 +77,8 @@ static void test_v3_oauth_migration(void)
       (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path); unlink(sidecar); }
 }
 
+void test_storage_failures(void);
+
 int main(void)
 {
     char path[] = "/tmp/mailcli-storage-test-XXXXXX";
@@ -115,6 +117,7 @@ int main(void)
     test_network_mail_buffer_limits();
     test_network_mime_fixtures();
     test_network_mime_filename_parameters();
+    test_storage_failures();
     test_v2_schema_migration();
     test_v3_oauth_migration();
     assert(fd >= 0);

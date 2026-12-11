@@ -1,0 +1,63 @@
+Content-Type: multipart/mixed; boundary=level11
+
+--level11
+Content-Type: multipart/mixed; boundary=level10
+
+--level10
+Content-Type: multipart/mixed; boundary=level9
+
+--level9
+Content-Type: multipart/mixed; boundary=level8
+
+--level8
+Content-Type: multipart/mixed; boundary=level7
+
+--level7
+Content-Type: multipart/mixed; boundary=level6
+
+--level6
+Content-Type: multipart/mixed; boundary=level5
+
+--level5
+Content-Type: multipart/mixed; boundary=level4
+
+--level4
+Content-Type: multipart/mixed; boundary=level3
+
+--level3
+Content-Type: multipart/mixed; boundary=level2
+
+--level2
+Content-Type: multipart/mixed; boundary=level1
+
+--level1
+Content-Type: multipart/mixed; boundary=level0
+
+--level0
+Content-Type: text/plain
+
+deep body
+
+--level0--
+
+--level1--
+
+--level2--
+
+--level3--
+
+--level4--
+
+--level5--
+
+--level6--
+
+--level7--
+
+--level8--
+
+--level9--
+
+--level10--
+
+--level11--

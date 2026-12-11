@@ -2,21 +2,26 @@
 
 ## Estado atual
 
-A árvore contém interface de linha de comando, TUI ncursesw, persistência SQLite para contas e até 300 mensagens recentes por pasta, detecção de provedores e transporte IMAP/SMTP por libcurl. A sessão ativa reutiliza a credencial durante atualização e envio. UIDVALIDITY, pasta e UID identificam a cópia local, que é atualizada em uma transação SQLite. A sincronização atualiza flags de mensagens já armazenadas e reutiliza seus corpos; cabeçalhos e corpos em cache não são baixados novamente, enquanto mensagens novas recebem cabeçalhos. A consulta periódica roda em thread e a TUI integra os resultados no laço principal. As mensagens têm categoria persistida: Gmail fornece rótulos via `X-GM-LABELS`, outros provedores usam regras locais de cabeçalhos. Há filtros locais sobre as mensagens carregadas, ações de marcação, arquivo, exclusão, resposta, encaminhamento, rascunhos e envio/recebimento MIME de anexos. A TUI navega com teclado e mouse.
+A árvore contém interface de linha de comando, TUI ncursesw, persistência SQLite para contas e até 300 mensagens recentes por pasta, detecção de provedores e transporte IMAP/SMTP por libcurl. A sessão ativa reutiliza a credencial durante atualização e envio. Conta, mailbox, UIDVALIDITY e UID identificam a cópia local, que é atualizada em uma transação SQLite; UIDNEXT por conta/pasta orienta a descoberta de UIDs novos, enquanto a reconciliação de membros atualiza flags e detecta remoções. A TUI executa tarefas de rede em uma fila limitada de workers e integra os resultados no laço principal. As mensagens têm categoria persistida: Gmail fornece rótulos via `X-GM-LABELS`, outros provedores usam regras locais de cabeçalhos. Há filtros locais sobre as mensagens carregadas, ações de marcação, arquivo, exclusão, resposta, encaminhamento, rascunhos e envio/recebimento MIME de anexos. A TUI navega com teclado e mouse.
 
 ## Camadas implementadas
 
 ```text
-TUI (ncursesw)
-    ↓ eventos e modelos de apresentação
-Aplicação (`src/application.c`: envio, ações de mensagem e listagem de pastas)
-    ├── Portas de rede → adaptador IMAP / SMTP
-    ├── Portas de armazenamento → SQLite / cache de corpos e anexos
-    ├── Porta de segredos → libsecret / prompt
-    └── MIME → parser próprio limitado, com suporte a `filename*` RFC 2231 e continuações codificadas
+CLI / TUI
+    ↓ casos de uso compartilhados
+`application.c` e `mailbox_service.c`
+    ├── `task_queue.c` → fila FIFO limitada usada pelas tarefas da TUI e autenticação
+    ├── `mail_session.c` / `mail_tasks.c` → sessão e integração dos resultados no chamador
+    ├── `backup.c` → exportação/importação criptografada, sem dependência da CLI
+    └── `network.c` → transporte libcurl e interface interna
+          ├── `imap.c` → comandos e sincronização IMAP
+          ├── `smtp.c` → envio SMTP
+          └── `mime.c` → parser MIME limitado
+`storage.c` → SQLite, migrações, cache e checkpoint UIDNEXT
+`auth_task.c` / `oauth.c` → tarefas de autenticação, OAuth e libsecret
 ```
 
-A CLI e a TUI chamam os mesmos casos de uso de envio SMTP, alteração de mensagens e listagem de pastas por `application.h`; esse módulo valida os argumentos de operação e delega transporte a `network.c`. A TUI executa sincronização, busca, alteração, listagem de pastas, busca de corpo, download/exportação e envio em workers. Workers não chamam ncurses nem escrevem no SQLite; a thread principal consome seus resultados e persiste as mudanças. Ao encerrar, sincronização, listagem, envio, busca, corpo, anexos, exportação e ações recebem cancelamento cooperativo; suas threads são aguardadas com `pthread_join` antes de limpar estruturas compartilhadas. Ações em lote verificam cancelamento entre UIDs, preservando a identificação das operações já confirmadas. A autenticação IMAP e a autorização/renovação OAuth usam `auth_task.c`: o worker possui cópias das entradas e a thread da TUI mantém um diálogo de progresso, redimensionamento, código de confirmação e cancelamento por Esc. É um fluxo modal; a fila unificada de tarefas continua prevista para P2. Dados associados a mensagens remotas usam conta + mailbox + UIDVALIDITY + UID. Dados locais são versionados por migrações; escrita de cache ocorre em transação SQLite.
+A CLI e a TUI compartilham os casos de uso de envio, alteração, pastas, sincronização, busca, leitura e backup pelas interfaces de `application.h`, `mailbox_service.h` e `backup.h`. A fila FIFO tem quatro workers e aceita até dezesseis handles pendentes; payloads pertencem ao chamador até `join`. Os callbacks de rede não chamam ncurses nem escrevem no SQLite. A thread da TUI consome resultados, verifica conta/mailbox antes de aplicar resultados que podem ficar obsoletos e persiste mudanças locais. Cancelamento é cooperativo e o encerramento aguarda tarefas antes de liberar estado. Ações em lote verificam cancelamento entre UIDs, preservando a identificação das operações já confirmadas. A autenticação IMAP e a autorização/renovação OAuth também submetem o trabalho à fila; o diálogo modal mantém progresso, redimensionamento, código de confirmação e cancelamento por Esc. Dados associados a mensagens remotas usam conta + mailbox + UIDVALIDITY + UID. Dados locais são versionados por migrações; escrita de cache ocorre em transação SQLite.
 
 Na sincronização e na busca remota, cada resposta de cabeçalho IMAP é limitada a 2 MiB. Os `UID FETCH` são processados em lotes de até quatro respostas; a capacidade total dos buffers de resposta ativos por tarefa não excede 16 MiB, e os buffers são liberados antes do próximo lote. O orçamento cobre esses buffers, não toda a memória do processo, de libcurl/TLS ou das estruturas de mensagens. A resposta inicial de SEARCH também é limitada a 2 MiB e liberada antes dos FETCH.
 
@@ -24,11 +29,11 @@ Somente uma consulta completa publica mensagens. Respostas SEARCH ausentes ou co
 
 A CLI pode exibir a cópia anterior com aviso em stderr e código 0 quando há cache; isso indica sucesso da consulta com fallback local, não sincronização remota bem-sucedida. Sem cache, retorna falha. A TUI mantém as mensagens anteriores e apresenta aviso. Nenhuma interface mescla os dados de uma sincronização incompleta com os dados persistidos. Essa política é conservadora: mesmo uma única mensagem removida durante FETCH exige uma nova consulta para atualizar a lista.
 
-Ao trocar de conta ou encerrar a TUI, a thread sinaliza cancelamento à transferência libcurl, aguarda a resposta da thread com `pthread_join` e só então limpa os dados compartilhados. A thread de rede não toca em ncurses.
+Ao trocar de conta ou encerrar a TUI, as tarefas de rede recebem cancelamento cooperativo; a fila conclui as tarefas e os handles são aguardados antes de limpar dados compartilhados. A thread de rede não toca em ncurses. Operações já confirmadas pelo servidor não podem ser revertidas pelo cancelamento.
 
 ## Fluxos principais
 
-- **Sincronização:** ler capacidades, conectar com TLS validado, autenticar, enumerar mailboxes, selecionar, comparar UIDVALIDITY, atualizar metadados e buscar corpo sob demanda. UIDNEXT está previsto na P2; CONDSTORE/QRESYNC fazem parte da expansão planejada para P3.
+- **Sincronização:** ler capacidades, conectar com TLS validado, autenticar, enumerar mailboxes, selecionar, comparar UIDVALIDITY, atualizar metadados e buscar corpo sob demanda. UIDNEXT é armazenado por conta/pasta (esquema 13) e usado para descobrir UIDs novos sem pressupor sequência; a listagem de membros ainda é reconciliada para detectar remoções, undelete e flags. Sem UIDNEXT ou após mudança de UIDVALIDITY, usa busca completa. CONDSTORE/QRESYNC fazem parte da expansão planejada para P3.
 - **Envio:** `mail_application_send` valida a solicitação e delega composição/transporte MIME a libcurl SMTP Submission com TLS e autenticação. No modo TUI, a tarefa retorna ao laço principal enquanto o envio continua; o resultado atualiza contato/rascunho na thread principal. Por padrão, a cópia em Enviados depende do provedor. A preferência por conta `sent-folder` habilita IMAP `APPEND` dos mesmos bytes MIME após aceitação SMTP. Falha da cópia é um resultado distinto e não provoca reenvio; veja [Enviados](ENVIADOS.md).
 - **Busca:** filtros locais percorrem campos das mensagens já carregadas, incluindo somente o corpo presente no cache; não há índice FTS5.
 
@@ -45,10 +50,7 @@ stdout/stderr são consumidos simultaneamente para evitar bloqueio de pipe.
 classificação conservadora da disponibilidade do corpo no cache.
 `include/version.h` é a fonte de versão para o executável e para os tarballs.
 
-A P1 está concluída na versão 2.1.0. A P2 continua com pendências: expansão
-dos casos de uso compartilhados, fila unificada de tarefas e divisão adicional
-dos módulos grandes, além das demais validações do plano. A fila completa e
-a navegação geral durante autenticação não são implementadas pelo diálogo modal.
+A P1 foi concluída na versão 2.1.0. A versão 2.2.0 extraiu serviços compartilhados de caixa, leitura, busca e backup; migrou tarefas de rede e autenticação para a fila limitada; separou transporte, IMAP, SMTP e MIME; e adicionou checkpoint UIDNEXT. O diálogo de autenticação continua modal. Busca FTS5, cache criptografado e CONDSTORE/QRESYNC não fazem parte da implementação atual.
 
 ## Autenticação e cancelamento em 2.1.0
 

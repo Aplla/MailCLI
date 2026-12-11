@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recebimento-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envio-SMTP-0B7285)
-![Versão](https://img.shields.io/badge/versão-2.1.0-2F9E44)
+![Versão](https://img.shields.io/badge/versão-2.2.0-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ O programa se conecta a servidores IMAP e SMTP, mantém um cache local para leit
 | Interface | TUI com teclado e mouse, múltiplas contas, atualização em segundo plano e atalhos configuráveis. |
 | Idiomas | Inglês (`en_US`), português (`pt_BR`) e espanhol (`es_ES`), no CLI e na TUI. |
 
-O MailCLI 2.1.0 limita os buffers da busca remota e preserva o cache anterior quando a sincronização fica incompleta. Consulte o [changelog](CHANGELOG.md#210). Autenticação e renovação OAuth agora usam um worker cancelável na TUI, e as tarefas de mensagens têm encerramento cooperativo.
+O MailCLI 2.2.0 compartilha serviços de caixa postal entre CLI e TUI, executa tarefas de rede em uma fila limitada de workers e separa os módulos IMAP, SMTP e MIME. Também mantém checkpoints UIDNEXT por pasta e preserva o cache anterior quando a sincronização fica incompleta. Consulte o [changelog](CHANGELOG.md#220).
 
 O MailCLI 2.0.0 adiciona um envelope JSON comum na CLI, indicação de disponibilidade do cache, IMAP APPEND opcional por conta para Enviados e pacotes locais de fonte/binário. Falha da cópia após aceitação SMTP tem resultado próprio para evitar reenvio. Consulte [notas da versão e limitações restantes](docs/RELEASE_2.0.0.md), [JSON para scripts](docs/CLI_JSON.md) e [configuração de Enviados](docs/ENVIADOS.md).
 

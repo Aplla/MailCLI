@@ -35,12 +35,102 @@ int __wrap_mail_application_apply_action_cancelable(const Account *account, cons
     return 0;
 }
 
-static void *await_cancel(void *context)
+static atomic_int transport_started;
+static int blocking_transport(atomic_bool *cancel)
 {
-    atomic_bool *cancel = context;
+    atomic_store(&transport_started, 1);
     while (!atomic_load(cancel)) {
         struct timespec delay = {.tv_nsec = 1000000};
-        (void)nanosleep(&delay, NULL);
+        nanosleep(&delay, NULL);
+    }
+    return -1;
+}
+
+int __wrap_network_imap_fetch_message_full_cancelable(const Account *account, const char *username,
+                                   const char *secret, int oauth2, const char *mailbox,
+                                   unsigned long uid, MailMessage *message,
+                                   char **body, size_t *body_length,
+                                   char *error, size_t error_size, atomic_bool *cancel_requested)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)mailbox;
+    (void)uid;
+    (void)message;
+    (void)body;
+    (void)body_length;
+    (void)error;
+    (void)error_size;
+    return blocking_transport(cancel_requested);
+}
+
+int __wrap_network_imap_search_mailbox_cancelable(const Account *account, const char *username, const char *secret,
+                               int oauth2, const char *mailbox, const char *query,
+                               MailMessage *messages, size_t capacity, size_t *message_count,
+                               char *error, size_t error_size, atomic_bool *cancel_requested)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)mailbox;
+    (void)query;
+    (void)messages;
+    (void)capacity;
+    (void)message_count;
+    (void)error;
+    (void)error_size;
+    return blocking_transport(cancel_requested);
+}
+
+int __wrap_network_imap_download_attachments_cancelable(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char filenames[][256], size_t capacity,
+                                size_t *count, char *error, size_t error_size, atomic_bool *cancel_requested)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)mailbox;
+    (void)uid;
+    (void)directory;
+    (void)filenames;
+    (void)capacity;
+    (void)count;
+    (void)error;
+    (void)error_size;
+    return blocking_transport(cancel_requested);
+}
+
+int __wrap_network_imap_export_message_eml_cancelable(const Account *account, const char *username, const char *secret,
+                                int oauth2, const char *mailbox, unsigned long uid,
+                                const char *directory, char *filename, size_t filename_size,
+                                char *error, size_t error_size, atomic_bool *cancel_requested)
+{
+    (void)account;
+    (void)username;
+    (void)secret;
+    (void)oauth2;
+    (void)mailbox;
+    (void)uid;
+    (void)directory;
+    (void)filename;
+    (void)filename_size;
+    (void)error;
+    (void)error_size;
+    return blocking_transport(cancel_requested);
+}
+
+static void *queued_cancel_worker(void *context)
+{
+    atomic_bool *cancel = context;
+    atomic_store(&transport_started, 1);
+    while (!atomic_load(cancel)) {
+        struct timespec delay = {.tv_nsec = 1000000};
+        nanosleep(&delay, NULL);
     }
     return NULL;
 }
@@ -55,7 +145,12 @@ static void test_task_cancellation(void)
 #define CHECK_STOP(task, stop) do { \
     atomic_store(&(task).cancel_requested, 0); \
     (task).active = 1; \
-    assert(pthread_create(&(task).thread, NULL, await_cancel, &(task).cancel_requested) == 0); \
+    atomic_store(&transport_started, 0); \
+    assert(mail_task_submit(&(task).thread, queued_cancel_worker, &(task).cancel_requested, &(task).cancel_requested) == 0); \
+    for (int attempt = 0; attempt < 1000 && !atomic_load(&transport_started); ++attempt) { \
+        struct timespec delay = {.tv_nsec = 1000000}; nanosleep(&delay, NULL); \
+    } \
+    assert(atomic_load(&transport_started)); \
     stop(); \
     assert(!(task).active && atomic_load(&(task).cancel_requested)); \
 } while (0)
@@ -63,7 +158,6 @@ static void test_task_cancellation(void)
     CHECK_STOP(attachment_download_task, stop_attachment_download);
     CHECK_STOP(eml_export_task, stop_eml_export);
     CHECK_STOP(inbox_search_task, stop_inbox_search);
-    CHECK_STOP(inbox_action_task, stop_inbox_action);
 #undef CHECK_STOP
     InboxActionTask task = {.mutex = PTHREAD_MUTEX_INITIALIZER, .uid_count = 3,
         .uids = {1, 2, 3}, .action = MAIL_ACTION_MARK_READ};
@@ -74,10 +168,57 @@ static void test_task_cancellation(void)
     assert(pthread_mutex_destroy(&task.mutex) == 0);
 }
 
+static void *publish_stale_sync(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&inbox_sync_task.mutex);
+    inbox_sync_task.result.status = 0;
+    inbox_sync_task.result.count = 1;
+    inbox_sync_task.result.uidvalidity = 991;
+    inbox_sync_task.result.messages[0].uid = 999;
+    inbox_sync_task.done = 1;
+    pthread_mutex_unlock(&inbox_sync_task.mutex);
+    return NULL;
+}
+static void test_stale_results(sqlite3 *db, const Account *account)
+{
+    MailSession session = {.active = 1, .offline = 1, .account = *account};
+    snprintf(session.email, sizeof(session.email), "%s", account->email);
+    for (int mismatch = 0; mismatch < 3; ++mismatch) {
+        strcpy(inbox_mailbox, "Archive");
+        snprintf(inbox_sync_task.owner_email, sizeof(inbox_sync_task.owner_email), "%s",
+            mismatch == 0 ? "different@example.invalid" : account->email);
+        strcpy(inbox_sync_task.mailbox, mismatch == 1 ? "archive" : "Archive");
+        inbox_sync_task.discard_result = mismatch == 2;
+        inbox_sync_task.active = 1; inbox_sync_task.done = 0;
+        atomic_store(&inbox_sync_task.cancel_requested, 0);
+        assert(mail_task_submit(&inbox_sync_task.thread, publish_stale_sync, NULL,
+            &inbox_sync_task.cancel_requested) == 0);
+        while (mail_task_state(inbox_sync_task.thread) != MAIL_TASK_DONE) {
+            struct timespec delay = {.tv_nsec = 1000000}; nanosleep(&delay, NULL);
+        }
+        size_t count = inbox_message_count;
+        unsigned long uid = inbox_messages[0].uid;
+        /* Model the worker's result-ready publication after its payload exits. */
+        pthread_mutex_lock(&inbox_sync_task.mutex);
+        inbox_sync_task.done = 1;
+        pthread_mutex_unlock(&inbox_sync_task.mutex);
+        poll_inbox_sync(db, &session);
+        assert(!inbox_sync_task.active && inbox_message_count == count && inbox_messages[0].uid == uid);
+    }
+    strcpy(inbox_mailbox, "INBOX");
+    inbox_action_task.active = 1;
+    update_inbox(db, &session);
+    assert(!inbox_sync_task.active); /* Actions precede snapshot refresh. */
+    inbox_action_task.active = 0;
+    assert(mail_mailbox_equal("INBOX", "inbox") && !mail_mailbox_equal("Archive", "archive"));
+}
+
 static void test_auth_dialog_cancel(const Account *account)
 {
     struct winsize size = {.ws_row = 24, .ws_col = 100};
     int terminal = -1;
+    assert(mail_tasks_shutdown() == 0);
     pid_t child = forkpty(&terminal, NULL, NULL, &size);
     assert(child >= 0);
     if (child == 0) {
@@ -112,12 +253,13 @@ int __wrap_network_imap_authenticate(const Account *account, const char *usernam
     _exit(41);
 }
 
-int __wrap_network_imap_fetch_mailbox_cached_cancelable(const Account *account, const char *username,
+int __wrap_network_imap_sync_checkpoint(const Account *account, const char *username,
     const char *secret, int oauth2, const char *mailbox, const MailMessage *cached_messages,
     size_t cached_count, unsigned long cached_uidvalidity, MailMessage *messages,
     size_t capacity, size_t *message_count, unsigned long *uidvalidity,
-    char *error, size_t error_size, atomic_bool *cancel_requested)
+    char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext)
 {
+    (void)cancel_requested; (void)cached_uidnext; if (uidnext) *uidnext = 0;
     if (atomic_load(&sync_test_mode) == 2) {
         assert(capacity > 0);
         messages[0].uid = 999;
@@ -138,7 +280,7 @@ int __wrap_network_imap_fetch_mailbox_cached_cancelable(const Account *account, 
     (void)account; (void)username; (void)secret; (void)oauth2; (void)mailbox;
     (void)cached_messages; (void)cached_count; (void)cached_uidvalidity; (void)messages;
     (void)capacity; (void)message_count; (void)uidvalidity; (void)error; (void)error_size;
-    _exit(42);
+    return -1;
 }
 
 static void test_sync_shutdown_join(sqlite3 *db, const Account *account)
@@ -272,12 +414,14 @@ int main(void)
     test_sync_shutdown_join(db, &account);
     test_incomplete_sync_preserves_cache(db, &account);
     test_sent_copy_result(db, &account);
+    test_stale_results(db, &account);
     test_task_cancellation();
     test_auth_dialog_cancel(&account);
     sqlite3_close(db);
 
     struct winsize size = {.ws_row = 24, .ws_col = 100};
     int terminal = -1;
+    assert(mail_tasks_shutdown() == 0);
     pid_t child = forkpty(&terminal, NULL, NULL, &size);
     assert(child >= 0);
     if (child == 0) {

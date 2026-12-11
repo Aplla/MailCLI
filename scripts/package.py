@@ -25,8 +25,8 @@ def source_files():
     # Never sweep the working directory: runtime databases, credentials, .git,
     # build products and unrecognized files do not belong in a source release.
     manifest = {
-        "src": {".c"}, "include": {".h"}, "docs": {".md"},
-        "tests": {".c", ".py", ".eml"}, "scripts": {".py"},
+        "src": {".c", ".h"}, "include": {".h"}, "docs": {".md"},
+        "tests": {".c", ".h", ".py", ".eml"}, "scripts": {".py"},
         "packaging": {".1"}, ".github/workflows": {".yml"},
     }
     for directory, suffixes in manifest.items():

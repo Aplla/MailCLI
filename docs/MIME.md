@@ -2,7 +2,7 @@
 
 MailCLI includes a bounded, in-process MIME reader for displaying text and saving attachments. It is intentionally a small subset parser; it is not a complete RFC 2045/2046/2231 implementation.
 
-For this release, `pkg-config` checks in the build environment found no GMime 3.x/2.6 or libetpan development package. To avoid introducing a dependency that is unavailable to the current build and deployment setup, the project retains this bounded subset and documents unsupported input explicitly. Re-evaluate a mature parser before adding more MIME features.
+The integration review compared GMime 3/4 and libetpan. GMime offers a dedicated MIME object model, streaming parser and codec support, but adds GLib-level API/ownership learning, a separate LGPL-2.1-or-later dependency and cross-version API considerations. libetpan covers mail protocols as well as MIME, which would overlap existing libcurl transport and expand the migration surface; it uses a permissive BSD-style license with additional notices. The current Makefile, CI and package manifests do not install either library, and `pkg-config` on the verified Arch Linux host found neither development package. For this release, MailCLI keeps its bounded subset parser to preserve its small dependency and deployment footprint. This is a documented cost decision, not a claim that the parser matches the standards coverage or maturity of either library. Reassess if MIME support grows beyond the listed subset.
 
 | Part or encoding | Current behavior |
 | --- | --- |
@@ -17,3 +17,7 @@ For this release, `pkg-config` checks in the build environment found no GMime 3.
 Unknown transfer encodings, malformed Base64/quoted-printable data, incomplete multipart bodies, and unsupported text encodings are not fully decoded. For malformed encoded text, display extraction returns no body; attachment download fails rather than writing a silently truncated file. A message body is bounded by the existing IMAP response limits. Each saved attachment is limited to 10 MiB decoded data; the complete fetched message is limited to 14 MiB.
 
 The parser does not currently implement all RFC 2231 parameter combinations, RFC 2047 encoded words in arbitrary MIME header fields, `message/rfc822` semantics, binary-to-text charset conversion, or full HTML rendering. These cases should be treated as unsupported/limited, not as a claim of full MIME conformance. The test corpus is under `tests/fixtures/mime/`; the simulated IMAP TLS test also exercises binary attachment bytes and boundary-like text.
+
+## Corpus and fuzzing
+
+The fixture corpus includes empty and duplicate headers, invalid charset/transfer data, binary NUL bytes, malformed RFC 2231 continuations and multipart nesting beyond the supported depth. `make fuzz-smoke` runs the standalone deterministic mutation harness over fixtures, bounded to 64 KiB per input and fixed 2,000 mutations per fixture. `make fuzz-libfuzzer` builds the same entry point with Clang libFuzzer, AddressSanitizer and UndefinedBehaviorSanitizer; pass a writable corpus directory to the resulting binary. The smoke target checks reproducible basic robustness; sustained fuzz campaigns and saved crash regressions remain maintainer work.

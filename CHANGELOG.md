@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+- Extract mailbox synchronization, search, read and cache operations into a shared service used by CLI and TUI; extract encrypted backup processing into a UI-independent service.
+- Replace per-operation TUI/auth pthread creation with a bounded FIFO worker pool, explicit payload ownership, cancellation, stale-context checks and orderly shutdown.
+- Split network transport, IMAP, SMTP and MIME implementation behind a private internal interface.
+- Store UIDNEXT checkpoints per mailbox and discover newly allocated UIDs from that checkpoint while reconciling mailbox membership, removals and flags; retain full search fallback when UIDNEXT is absent or UIDVALIDITY changes.
+- Evaluate GMime and libetpan integration tradeoffs, expand malformed MIME fixtures, and add deterministic mutation smoke tests plus an optional libFuzzer target.
+- Extend local TLS tests for STARTTLS, XOAUTH2, OAuth refresh/rotation, device-code flow, browser PKCE, invalid state and credential-vault failure.
+- Exercise active worker cancellation and stale results, SQLite contention, SQLITE_FULL, interrupted writes and transactional migration recovery.
+- Require protocol integration to run in CI, add protocol ASan/UBSan and MIME mutation jobs, and validate source packaging/staged installation on the Arch Linux build environment.
+- Upgrade SQLite schema to 13 with transactional UIDNEXT migration; encrypted backup formats remain compatible.
+
 ## 2.1.0
 
 - Bound remote IMAP search to four concurrent header responses, with a 2 MiB response limit and a 16 MiB aggregate buffer-capacity budget; release buffers between batches.

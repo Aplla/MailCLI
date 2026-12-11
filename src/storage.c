@@ -99,7 +99,7 @@ int storage_open(sqlite3 **db, const char *path)
         schema_version = sqlite3_column_int(version_statement, 0);
     else result = SQLITE_ERROR;
     sqlite3_finalize(version_statement);
-    if (result != SQLITE_OK || schema_version > 12) {
+    if (result != SQLITE_OK || schema_version > 13) {
         fprintf(stderr, "Versão do banco mailcli não suportada.\n");
         sqlite3_close(*db);
         *db = NULL;
@@ -110,7 +110,7 @@ int storage_open(sqlite3 **db, const char *path)
         *db = NULL;
         return -1;
     }
-    if (schema_version == 12) return 0;
+    if (schema_version == 13) return 0;
     if (
         exec_sql(*db, "BEGIN IMMEDIATE;") != 0 || exec_sql(*db, schema) != 0 ||
         (schema_version == 1 && exec_sql(*db,
@@ -147,7 +147,8 @@ int storage_open(sqlite3 **db, const char *path)
         (schema_version < 11 && exec_sql(*db,
             "ALTER TABLE cached_messages ADD COLUMN category INTEGER NOT NULL DEFAULT -1;") != 0) ||
         (schema_version < 12 && exec_sql(*db, feature_schema) != 0) ||
-        exec_sql(*db, "PRAGMA user_version=12;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
+        (schema_version < 13 && exec_sql(*db, "ALTER TABLE mailbox_cache ADD COLUMN uidnext INTEGER NOT NULL DEFAULT 0 CHECK(uidnext BETWEEN 0 AND 4294967295);") != 0) ||
+        exec_sql(*db, "PRAGMA user_version=13;") != 0 || exec_sql(*db, "COMMIT;") != 0) {
         (void)sqlite3_exec(*db, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(*db);
         *db = NULL;
@@ -242,14 +243,14 @@ int storage_feature_delete(sqlite3 *db, const char *email, const char *kind, con
     return result == SQLITE_DONE ? 0 : -1;
 }
 
-int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
+int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
                                  unsigned long uidvalidity, const MailMessage *messages,
-                                 size_t message_count)
+                                 size_t message_count, unsigned long uidnext)
 {
     sqlite3_stmt *statement = NULL;
     int result;
     if (db == NULL || email == NULL || mailbox == NULL || mailbox[0] == '\0' ||
-        uidvalidity == 0 || uidvalidity > INT64_MAX ||
+        uidvalidity == 0 || uidvalidity > UINT32_MAX || uidnext > UINT32_MAX ||
         (messages == NULL && message_count != 0) || message_count > MAILCLI_INBOX_LIMIT) return -1;
     for (size_t i = 0; i < message_count; ++i)
         if (messages[i].uid == 0 || messages[i].uid > INT64_MAX ||
@@ -257,13 +258,14 @@ int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const c
             messages[i].category > MAIL_CATEGORY_PURCHASES) return -1;
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
     result = sqlite3_prepare_v2(db,
-        "INSERT INTO mailbox_cache(account_id,mailbox,uidvalidity,synced_at) "
-        "SELECT id,?,?,CURRENT_TIMESTAMP FROM accounts WHERE email=? COLLATE NOCASE "
-        "ON CONFLICT(account_id,mailbox) DO UPDATE SET uidvalidity=excluded.uidvalidity,synced_at=excluded.synced_at",
+        "INSERT INTO mailbox_cache(account_id,mailbox,uidvalidity,synced_at,uidnext) "
+        "SELECT id,?,?,CURRENT_TIMESTAMP,? FROM accounts WHERE email=? COLLATE NOCASE "
+        "ON CONFLICT(account_id,mailbox) DO UPDATE SET uidvalidity=excluded.uidvalidity,synced_at=excluded.synced_at,uidnext=excluded.uidnext",
         -1, &statement, NULL);
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, mailbox, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 2, (sqlite3_int64)uidvalidity);
-    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 3, email, -1, SQLITE_TRANSIENT);
+    if (result == SQLITE_OK) result = sqlite3_bind_int64(statement, 3, (sqlite3_int64)uidnext);
+    if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 4, email, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_step(statement);
     if (result == SQLITE_DONE && sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
     sqlite3_finalize(statement);
@@ -305,6 +307,14 @@ int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const c
     return (result == SQLITE_OK || result == SQLITE_DONE) ? 0 : -1;
 }
 
+int storage_messages_save_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
+                                 unsigned long uidvalidity, const MailMessage *messages,
+                                 size_t message_count)
+{
+    return storage_messages_save_checkpoint(db, email, mailbox, uidvalidity, messages,
+        message_count, 0);
+}
+
 int storage_messages_save_recent(sqlite3 *db, const char *email, unsigned long uidvalidity,
                                  const MailMessage *messages, size_t message_count)
 {
@@ -312,19 +322,20 @@ int storage_messages_save_recent(sqlite3 *db, const char *email, unsigned long u
                                                  messages, message_count);
 }
 
-int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
+int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
                                  MailMessage *messages, size_t capacity,
-                                 size_t *message_count, unsigned long *uidvalidity)
+                                 size_t *message_count, unsigned long *uidvalidity, unsigned long *uidnext)
 {
     sqlite3_stmt *statement = NULL;
     int result;
     if (db == NULL || email == NULL || mailbox == NULL || messages == NULL || capacity == 0 ||
-        message_count == NULL || uidvalidity == NULL) return -1;
+        message_count == NULL || uidvalidity == NULL || uidnext == NULL) return -1;
     if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
     *message_count = 0;
     *uidvalidity = 0;
+    *uidnext = 0;
     result = sqlite3_prepare_v2(db,
-        "SELECT mc.uidvalidity,cm.uid,cm.sender,cm.subject,cm.sent_at,cm.body,cm.is_read,cm.is_starred,cm.message_id,cm.category "
+        "SELECT mc.uidvalidity,cm.uid,cm.sender,cm.subject,cm.sent_at,cm.body,cm.is_read,cm.is_starred,cm.message_id,cm.category,mc.uidnext "
         "FROM mailbox_cache mc LEFT JOIN cached_messages cm "
         "ON cm.account_id=mc.account_id AND cm.mailbox=mc.mailbox AND cm.uidvalidity=mc.uidvalidity "
         "WHERE mc.account_id=(SELECT id FROM accounts WHERE email=? COLLATE NOCASE) AND mc.mailbox=? "
@@ -335,6 +346,7 @@ int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const c
     while (result == SQLITE_OK && (result = sqlite3_step(statement)) == SQLITE_ROW) {
         MailMessage *message = &messages[*message_count];
         *uidvalidity = (unsigned long)sqlite3_column_int64(statement, 0);
+        *uidnext = (unsigned long)sqlite3_column_int64(statement, 10);
         if (sqlite3_column_type(statement, 1) == SQLITE_NULL) {
             /* The LEFT JOIN row still carries UIDVALIDITY for an empty cache. */
             result = SQLITE_OK;
@@ -354,8 +366,17 @@ int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const c
     }
     if (result == SQLITE_OK) result = SQLITE_DONE;
     sqlite3_finalize(statement);
-    if (result != SQLITE_DONE) { *message_count = 0; *uidvalidity = 0; return -1; }
+    if (result != SQLITE_DONE) { *message_count = 0; *uidvalidity = 0; *uidnext = 0; return -1; }
     return 0;
+}
+
+int storage_messages_load_recent_mailbox(sqlite3 *db, const char *email, const char *mailbox,
+                                 MailMessage *messages, size_t capacity,
+                                 size_t *message_count, unsigned long *uidvalidity)
+{
+    unsigned long uidnext = 0;
+    return storage_messages_load_checkpoint(db, email, mailbox, messages, capacity,
+        message_count, uidvalidity, &uidnext);
 }
 
 int storage_messages_load_recent(sqlite3 *db, const char *email,

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "auth_task.h"
+#include "task_queue.h"
 #include "network.h"
 #include "oauth.h"
 #include <pthread.h>
@@ -8,7 +9,7 @@
 #include <string.h>
 
 struct AuthTask {
-    pthread_t thread;
+    MailTask *thread;
     pthread_mutex_t mutex;
     pthread_cond_t input;
     atomic_bool cancel;
@@ -107,7 +108,7 @@ AuthTask *auth_task_start(const Account *account, const char *username,
     task->oauth = oauth;
     task->refresh_only = refresh_only;
     task->cancellable = g_cancellable_new();
-    if (pthread_create(&task->thread, NULL, authorize, task) == 0) return task;
+    if (mail_task_submit(&task->thread, authorize, task, &task->cancel) == 0) return task;
 fail:
     for (size_t i = 0; i < 6; ++i) free(task->owned[i]);
     if (task->cancellable) g_object_unref(task->cancellable);
@@ -147,7 +148,7 @@ void auth_task_cancel(AuthTask *task)
 
 int auth_task_finish(AuthTask *task, AuthResult *result)
 {
-    if (pthread_join(task->thread, NULL) != 0) return -1;
+    if (mail_task_join(task->thread) != 0) return -1;
     *result = task->result;
     for (size_t i = 0; i < 6; ++i) free(task->owned[i]);
     g_object_unref(task->cancellable);

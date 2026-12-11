@@ -7,7 +7,7 @@ LDFLAGS ?=
 LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlite3 libcurl glib-2.0 json-c libsecret-1 openssl)
 LDLIBS += -pthread
 TARGET := build/mailcli
-SOURCES := src/main.c src/cli.c src/cli_output.c src/ui.c src/auth_task.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
+SOURCES := src/main.c src/cli.c src/backup.c src/cli_output.c src/ui.c src/mail_tasks.c src/mail_session.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c
 OBJECTS := $(SOURCES:src/%.c=build/%.o)
 DEPFILES := $(OBJECTS:.o=.d)
 TEST_TARGET := build/test_storage
@@ -21,6 +21,8 @@ BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 DOCDIR ?= $(PREFIX)/share/doc/mailcli
 PYTHON ?= python3
+ALLOW_PROTOCOL_SKIP ?= 0
+FUZZ_CC ?= clang
 
 .PHONY: all build clean debug release test integration-test asan-ubsan-test install uninstall benchmark-backup-kdf dist package
 all: $(TARGET)
@@ -42,30 +44,30 @@ debug: clean $(TARGET)
 release: CFLAGS := -O2 -DNDEBUG -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
 release: clean $(TARGET)
 
-$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/storage.c src/provider.c src/network.c include/application.h include/storage.h include/provider.h include/network.h
+$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c include/application.h include/storage.h include/provider.h include/network.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/storage.c src/provider.c src/network.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c $(LDLIBS)
 
-$(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/cli_output.c src/auth_task.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c include/cli.h include/cli_output.h include/version.h include/application.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
+$(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/backup.c src/cli_output.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c include/cli.h include/cli_output.h include/version.h include/application.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_offline.c src/cli.c src/cli_output.c src/auth_task.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_offline.c src/cli.c src/backup.c src/cli_output.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
 		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
 		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize_with_client_secret \
 		-Wl,--wrap=oauth_login_mode_store -Wl,--wrap=oauth_credential_export \
 		-Wl,--wrap=oauth_credential_import -Wl,--wrap=oauth_forget \
 		-Wl,--wrap=network_imap_authenticate \
-		-Wl,--wrap=network_imap_fetch_mailbox_cached -Wl,--wrap=network_smtp_send_with_copy
+		-Wl,--wrap=network_imap_sync_checkpoint -Wl,--wrap=network_smtp_send_with_copy
 
-$(TEST_TUI_TARGET): include/version.h include/cli_output.h include/auth_task.h include/oauth.h include/network.h include/application.h tests/unit/test_tui_offline.c src/ui.c src/cli.c src/cli_output.c src/auth_task.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c
+$(TEST_TUI_TARGET): include/version.h include/cli_output.h include/auth_task.h include/oauth.h include/network.h include/application.h tests/unit/test_tui_offline.c src/ui.c src/mail_tasks.c src/mail_session.c src/cli.c src/backup.c src/cli_output.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_tui_offline.c src/cli.c src/cli_output.c src/auth_task.c src/application.c src/storage.c src/provider.c src/network.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_tui_offline.c src/mail_tasks.c src/mail_session.c src/cli.c src/backup.c src/cli_output.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c $(LDLIBS) -lutil \
 		-Wl,--wrap=oauth_login_mode_load -Wl,--wrap=oauth_password_load \
 		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize \
-		-Wl,--wrap=network_imap_authenticate -Wl,--wrap=network_imap_authenticate_cancelable -Wl,--wrap=mail_application_apply_action_cancelable -Wl,--wrap=network_imap_fetch_mailbox_cached_cancelable -Wl,--wrap=network_smtp_send_with_copy
+		-Wl,--wrap=network_imap_authenticate -Wl,--wrap=network_imap_authenticate_cancelable -Wl,--wrap=mail_application_apply_action_cancelable -Wl,--wrap=network_imap_fetch_message_full_cancelable -Wl,--wrap=network_imap_search_mailbox_cancelable -Wl,--wrap=network_imap_download_attachments_cancelable -Wl,--wrap=network_imap_export_message_eml_cancelable -Wl,--wrap=network_imap_sync_checkpoint -Wl,--wrap=network_smtp_send_with_copy
 
-$(TEST_PROTOCOL_TARGET): tests/integration/test_protocol_tls.c src/provider.c src/network.c src/oauth.c include/oauth.h include/network.h include/provider.h include/storage.h
+$(TEST_PROTOCOL_TARGET): tests/integration/oauth_mock.h tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c include/oauth.h include/network.h include/provider.h include/storage.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_PROTOCOL_TESTING -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c src/oauth.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_PROTOCOL_TESTING -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c $(LDLIBS) -Wl,--wrap=secret_password_lookup_sync -Wl,--wrap=secret_password_store_sync
 
 build/benchmark_backup_kdf: tests/benchmark/backup_kdf.c
 	@mkdir -p $(dir $@)
@@ -78,12 +80,13 @@ $(TEST_OUTPUT_TARGET): tests/unit/test_cli_output.c src/cli_output.c include/cli
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_output.c src/cli_output.c $(LDLIBS)
 
-$(TEST_AUTH_TARGET): tests/unit/test_auth_task.c src/auth_task.c src/oauth.c src/network.c src/provider.c include/auth_task.h include/oauth.h include/network.h
+$(TEST_AUTH_TARGET): tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c include/auth_task.h include/oauth.h include/network.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/unit/test_auth_task.c src/auth_task.c src/oauth.c src/network.c src/provider.c $(LDLIBS) \
+	$(CC) $(CPPFLAGS) -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c $(LDLIBS) \
 		-Wl,--wrap=oauth_authorize_ex -Wl,--wrap=network_imap_authenticate_cancelable
 
-test: $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TEST_OUTPUT_TARGET) $(TEST_AUTH_TARGET) $(TARGET)
+test: build/test_task_queue $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TEST_OUTPUT_TARGET) $(TEST_AUTH_TARGET) $(TARGET)
+	./build/test_task_queue
 	./$(TEST_TARGET)
 	./$(TEST_CLI_TARGET)
 	./$(TEST_TUI_TARGET)
@@ -110,7 +113,7 @@ test: $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TEST_OUTPUT_TARGET)
 
 integration-test: $(TEST_PROTOCOL_TARGET)
 	@./$(TEST_PROTOCOL_TARGET); result=$$?; \
-	if [ $$result -eq 77 ]; then \
+	if [ $$result -eq 77 ] && [ "$(ALLOW_PROTOCOL_SKIP)" = 1 ]; then \
 		echo "Protocol integration tests skipped: loopback sockets are unavailable"; \
 	elif [ $$result -ne 0 ]; then \
 		exit $$result; \
@@ -142,3 +145,24 @@ uninstall:
 
 clean:
 	rm -rf build
+
+# Keep fuzz instrumentation separate from the application build.
+build/fuzz_mime: tests/fuzz/mime_fuzz.c src/mime.c src/network_internal.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DMAILCLI_FUZZ_STANDALONE -o $@ tests/fuzz/mime_fuzz.c src/mime.c $(LDLIBS)
+
+fuzz-smoke: build/fuzz_mime
+	./build/fuzz_mime tests/fixtures/mime/*.eml
+
+fuzz-libfuzzer:
+	@mkdir -p build
+	$(FUZZ_CC) $(CPPFLAGS) -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -o build/fuzz_mime_libfuzzer tests/fuzz/mime_fuzz.c src/mime.c $(LDLIBS)
+
+protocol-sanitizers:
+	$(MAKE) integration-test TEST_PROTOCOL_TARGET=build/test_protocol_sanitized CFLAGS='-O1 -g3 -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2 -fsanitize=address,undefined -fno-omit-frame-pointer'
+
+.PHONY: fuzz-smoke fuzz-libfuzzer protocol-sanitizers
+
+build/test_task_queue: tests/unit/test_task_queue.c src/task_queue.c include/task_queue.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_task_queue.c src/task_queue.c $(LDLIBS)

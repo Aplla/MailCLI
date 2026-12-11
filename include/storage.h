@@ -94,4 +94,11 @@ int storage_feature_list(sqlite3 *db, const char *email, const char *kind,
 int storage_feature_delete(sqlite3 *db, const char *email, const char *kind, const char *name);
 const char *storage_default_path(void);
 
+/* Checkpoint and snapshot are written in the same transaction. Zero UIDNEXT
+ * disables incremental discovery (legacy cache or unsupported server). */
+int storage_messages_save_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+    unsigned long uidvalidity, const MailMessage *messages, size_t count, unsigned long uidnext);
+int storage_messages_load_checkpoint(sqlite3 *db, const char *email, const char *mailbox,
+    MailMessage *messages, size_t capacity, size_t *count, unsigned long *uidvalidity,
+    unsigned long *uidnext);
 #endif

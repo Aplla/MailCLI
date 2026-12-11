@@ -27,6 +27,9 @@ typedef enum { TEST_IMAP, TEST_SMTP, TEST_HTTP } TestProtocol;
 int oauth_test_post(const char *url, const char *ca, GCancellable *cancel, long timeout_seconds);
 
 typedef struct {
+    int starttls, oauth2, oauth_scenario;
+    unsigned long uidnext, validity, missing_uid;
+    atomic_int discoveries, headers;
     int listener;
     int port;
     TestProtocol protocol;
@@ -100,6 +103,19 @@ static int ssl_read_line(SSL *ssl, char *line, size_t capacity)
     return (int)used;
 }
 
+#include "oauth_mock.h"
+
+static void check_xoauth2(const char *encoded)
+{
+    unsigned char decoded[2048];
+    size_t length = strcspn(encoded, "\r\n");
+    assert(length < sizeof(decoded) && length % 4 == 0);
+    int n = EVP_DecodeBlock(decoded, (const unsigned char *)encoded, (int)length);
+    assert(n > 0 && (size_t)n < sizeof(decoded));
+    decoded[n] = 0;
+    assert(strstr((char *)decoded, "user=user@example.invalid\1auth=Bearer synthetic-token\1\1"));
+}
+
 static void imap_serve(SSL *ssl, TestServer *server)
 {
     static const char attachment_message[] =
@@ -133,7 +149,7 @@ static void imap_serve(SSL *ssl, TestServer *server)
         (void)ssl_write_all(ssl, "not an IMAP greeting\r\n");
         return;
     }
-    if (ssl_write_all(ssl, "* OK local test server ready\r\n") != 0) return;
+    if (!server->starttls && ssl_write_all(ssl, "* OK local test server ready\r\n") != 0) return;
     if (server->disconnect_after_greeting) return;
     if (server->stall_after_greeting) { atomic_store(&server->stalled, 1); sleep(3); return; }
     while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
@@ -144,9 +160,22 @@ static void imap_serve(SSL *ssl, TestServer *server)
                 (void)ssl_write_all(ssl, "malformed capability response\r\n");
                 return;
             }
-            if (ssl_write_all(ssl, "* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGIN\r\n") != 0) return;
+            if (ssl_write_all(ssl, "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 LOGIN\r\n") != 0) return;
             char response[96];
             (void)snprintf(response, sizeof(response), "%s OK capability complete\r\n", tag);
+            if (ssl_write_all(ssl, response) != 0) return;
+        } else if (strstr(line, "AUTHENTICATE XOAUTH2") != NULL) {
+            assert(server->oauth2);
+            char *encoded = strstr(line, "AUTHENTICATE XOAUTH2") + strlen("AUTHENTICATE XOAUTH2");
+            while (*encoded == ' ') encoded++;
+            if (*encoded == '\r' || *encoded == '\n') {
+                if (ssl_write_all(ssl, "+ \r\n") != 0 || ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+                encoded = line;
+            }
+            check_xoauth2(encoded);
+            char response[96];
+            snprintf(response, sizeof(response), "%s %s\r\n", tag,
+                server->reject_auth ? "NO authentication rejected" : "OK authenticated");
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (strstr(line, "AUTHENTICATE PLAIN") != NULL) {
             if (strchr(line, ' ') != NULL && strstr(line, "PLAIN ") != NULL &&
@@ -194,9 +223,11 @@ static void imap_serve(SSL *ssl, TestServer *server)
             (void)snprintf(response, sizeof(response), "%s OK [APPENDUID 4242 42] stored\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, "STATUS ") != NULL) {
-            char response[128];
-            (void)snprintf(response, sizeof(response),
-                "* STATUS \"INBOX\" (UIDVALIDITY 4242)\r\n%s OK status complete\r\n", tag);
+            char response[256];
+            if (server->uidnext)
+                snprintf(response, sizeof(response), "* STATUS \"INBOX\" (UIDVALIDITY %lu UIDNEXT %lu)\r\n%s OK status complete\r\n",
+                    server->validity ? server->validity : 4242UL, server->uidnext, tag);
+            else snprintf(response, sizeof(response), "* STATUS \"INBOX\" (UIDVALIDITY 4242)\r\n%s OK status complete\r\n", tag);
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->sync_mode && strstr(line, " SELECT ") != NULL) {
             char response[160];
@@ -212,7 +243,14 @@ static void imap_serve(SSL *ssl, TestServer *server)
                 continue;
             }
             if (ssl_write_all(ssl, "* SEARCH") != 0) return;
+            unsigned long lower = 1, upper = 4294967295UL;
+            const char *range = strstr(line, "UID SEARCH UID ");
+            if (range) {
+                assert(sscanf(range, "UID SEARCH UID %lu:%lu", &lower, &upper) == 2);
+                if (lower > 1) atomic_fetch_add(&server->discoveries, 1);
+            }
             for (unsigned int uid = 1; uid <= server->search_total; ++uid) {
+                if (uid < lower || uid > upper || uid == server->missing_uid) continue;
                 char item[32];
                 (void)snprintf(item, sizeof(item), " %u", uid);
                 if (ssl_write_all(ssl, item) != 0) return;
@@ -222,6 +260,7 @@ static void imap_serve(SSL *ssl, TestServer *server)
             if (ssl_write_all(ssl, response) != 0) return;
         } else if (server->batch_mode && strstr(line, "UID FETCH ") != NULL &&
                    strstr(line, "BODY.PEEK[HEADER]") != NULL) {
+            atomic_fetch_add(&server->headers, 1);
             unsigned long uid = 0;
             assert(sscanf(strstr(line, "UID FETCH "), "UID FETCH %lu", &uid) == 1);
             char response[160];
@@ -331,7 +370,7 @@ static void smtp_serve(SSL *ssl, TestServer *server)
         (void)ssl_write_all(ssl, "not an SMTP greeting\r\n");
         return;
     }
-    if (ssl_write_all(ssl, "220 localhost ESMTP ready\r\n") != 0) return;
+    if (!server->starttls && ssl_write_all(ssl, "220 localhost ESMTP ready\r\n") != 0) return;
     if (server->disconnect_after_greeting) return;
     if (server->stall_after_greeting) { sleep(3); return; }
     while (ssl_read_line(ssl, line, sizeof(line)) > 0) {
@@ -340,7 +379,17 @@ static void smtp_serve(SSL *ssl, TestServer *server)
                 (void)ssl_write_all(ssl, "malformed EHLO response\r\n");
                 return;
             }
-            if (ssl_write_all(ssl, "250-localhost\r\n250 AUTH PLAIN LOGIN\r\n") != 0) return;
+            if (ssl_write_all(ssl, "250-localhost\r\n250 AUTH PLAIN LOGIN XOAUTH2\r\n") != 0) return;
+        } else if (strncasecmp(line, "AUTH XOAUTH2", 12) == 0) {
+            assert(server->oauth2);
+            const char *encoded = line + 12;
+            while (*encoded == ' ') encoded++;
+            if (*encoded == '\r' || *encoded == '\n') {
+                if (ssl_write_all(ssl, "334 \r\n") != 0 || ssl_read_line(ssl, line, sizeof(line)) <= 0) return;
+                encoded = line;
+            }
+            check_xoauth2(encoded);
+            if (ssl_write_all(ssl, server->reject_auth ? "535 rejected\r\n" : "235 authenticated\r\n") != 0) return;
         } else if (strncasecmp(line, "AUTH PLAIN", 10) == 0) {
             const char *initial_response = line + 10;
             while (*initial_response == ' ' || *initial_response == '\t') initial_response++;
@@ -410,6 +459,37 @@ static void *serve_connection(void *context)
     return NULL;
 }
 
+static int upgrade_tls(int fd, TestProtocol protocol)
+{
+    const char *greeting = protocol == TEST_IMAP ? "* OK ready\r\n" : "220 ready\r\n";
+    if (send(fd, greeting, strlen(greeting), 0) < 0) return -1;
+    char line[2048], response[256], tag[32];
+    for (;;) {
+        size_t n = 0;
+        while (n + 1 < sizeof(line)) {
+            if (recv(fd, line + n, 1, 0) != 1) return -1;
+            if (line[n++] == '\n') break;
+        }
+        line[n] = 0;
+        assert(!strstr(line, "AUTH") && !strstr(line, "LOGIN"));
+        if (protocol == TEST_IMAP) {
+            assert(sscanf(line, "%31s", tag) == 1);
+            if (strstr(line, "STARTTLS")) {
+                snprintf(response, sizeof(response), "%s OK begin TLS\r\n", tag);
+                return send(fd, response, strlen(response), 0) > 0 ? 0 : -1;
+            }
+            assert(strstr(line, "CAPABILITY"));
+            snprintf(response, sizeof(response), "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\n%s OK capabilities\r\n", tag);
+        } else {
+            if (strstr(line, "STARTTLS"))
+                return send(fd, "220 begin TLS\r\n", 15, 0) > 0 ? 0 : -1;
+            assert(strstr(line, "EHLO"));
+            snprintf(response, sizeof(response), "250-localhost\r\n250 STARTTLS\r\n");
+        }
+        if (send(fd, response, strlen(response), 0) < 0) return -1;
+    }
+}
+
 static void *test_server_run(void *context)
 {
     TestServer *server = context;
@@ -417,6 +497,21 @@ static void *test_server_run(void *context)
     assert(ssl_context != NULL);
     assert(SSL_CTX_use_certificate_file(ssl_context, server->certificate_path, SSL_FILETYPE_PEM) == 1);
     assert(SSL_CTX_use_PrivateKey_file(ssl_context, server->key_path, SSL_FILETYPE_PEM) == 1);
+    if (server->oauth_scenario) {
+        int count = server->oauth_scenario == 3 ? 3 : 1;
+        for (int i = 0; i < count; ++i) {
+            struct pollfd descriptor = {.fd = server->listener, .events = POLLIN};
+            assert(poll(&descriptor, 1, 6000) > 0);
+            int client = accept(server->listener, NULL, NULL); assert(client >= 0);
+            struct timeval timeout = {.tv_sec = 4};
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            SSL *ssl = SSL_new(ssl_context); assert(ssl && SSL_set_fd(ssl, client) == 1);
+            assert(SSL_accept(ssl) == 1);
+            serve_oauth_http(ssl, server->oauth_scenario, i);
+            SSL_free(ssl); close(client);
+        }
+        close(server->listener); SSL_CTX_free(ssl_context); return NULL;
+    }
     if (server->batch_mode) {
         TestConnection connections[32];
         pthread_t threads[32];
@@ -446,7 +541,7 @@ static void *test_server_run(void *context)
     (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     SSL *ssl = SSL_new(ssl_context);
     assert(ssl != NULL && SSL_set_fd(ssl, client) == 1);
-    if (SSL_accept(ssl) == 1) {
+    if ((!server->starttls || upgrade_tls(client, server->protocol) == 0) && SSL_accept(ssl) == 1) {
         if (server->protocol == TEST_HTTP) { atomic_store(&server->stalled, 1); sleep(3); }
         else if (server->protocol == TEST_IMAP) imap_serve(ssl, server);
         else smtp_serve(ssl, server);
@@ -548,6 +643,59 @@ static int start_server(TestServer *server, TestProtocol protocol, int reject_au
     server->key_path = key_path;
     assert(pthread_create(thread, NULL, test_server_run, server) == 0);
     return 0;
+}
+
+static void run_oauth_flow(int scenario, const char *certificate_path, const char *key_path)
+{
+    TestServer server = {.oauth_scenario = scenario};
+    pthread_t thread;
+    if (start_server(&server, TEST_HTTP, 0, 0, 0, 0, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    oauth_clear_session_cache();
+    vault_refresh[0] = 0; vault_rotations = 0; vault_unavailable = scenario == 6;
+    if (scenario == 1 || scenario == 2) strcpy(vault_refresh, "old-refresh");
+    char base[128]; snprintf(base, sizeof(base), "https://127.0.0.1:%d", server.port);
+    oauth_test_services(base, certificate_path, mock_browser);
+    Account account = {.email = "user@example.invalid", .oauth_client_id = "synthetic-client",
+        .provider = scenario == 3 ? MAIL_PROVIDER_OUTLOOK : scenario >= 5 ? MAIL_PROVIDER_YANDEX : MAIL_PROVIDER_GMAIL};
+    OAuthOptions options = {.refresh_only = scenario <= 2, .notify = mock_notice, .read_code = mock_code};
+    char access[4096], error[256];
+    time_t before = time(NULL);
+    int result = oauth_authorize_ex(&account, "synthetic-secret", access, sizeof(access), error, sizeof(error), &options);
+    assert(pthread_join(thread, NULL) == 0);
+    if (browser_started) { assert(pthread_join(browser_thread, NULL) == 0); browser_started = 0; }
+    oauth_test_services(NULL, NULL, NULL);
+    if (scenario == 2) assert(result != 0 && !access[0] && vault_rotations == 0);
+    else {
+        assert(result == 0 && strcmp(access, "synthetic-access") == 0);
+        assert(options.expires_in == 120 && options.valid_until >= before + 108);
+        if (vault_unavailable) {
+            char retained[4096];
+            assert(error[0] && oauth_credential_export(account.email, "refresh", retained, sizeof(retained)) == 0);
+            assert(strcmp(retained, "rotated-refresh") == 0);
+        } else assert(vault_rotations == 1 && strcmp(vault_refresh, "rotated-refresh") == 0);
+    }
+    oauth_clear_session_cache();
+    vault_unavailable = 0; vault_refresh[0] = 0;
+}
+
+static void run_extended_auth(TestProtocol protocol, int starttls, int oauth2, int reject,
+    const char *certificate_path, const char *key_path)
+{
+    TestServer server = {.starttls = starttls, .oauth2 = oauth2};
+    pthread_t thread;
+    if (start_server(&server, protocol, reject, 0, 0, 0, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM,
+        starttls ? MAIL_SECURITY_STARTTLS : MAIL_SECURITY_IMPLICIT_TLS,
+        starttls ? MAIL_SECURITY_STARTTLS : MAIL_SECURITY_IMPLICIT_TLS, certificate_path, ""};
+    char error[256];
+    int result = protocol == TEST_IMAP
+        ? network_imap_authenticate(&account, account.email, oauth2 ? "synthetic-token" : "password", oauth2, error, sizeof(error))
+        : network_smtp_authenticate(&account, account.email, oauth2 ? "synthetic-token" : "password", oauth2, error, sizeof(error));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(reject ? result != 0 : result == 0);
 }
 
 static void run_auth_case(TestProtocol protocol, int reject_auth, int trust_certificate,
@@ -1045,6 +1193,43 @@ static void run_cancel_transfer_case(int operation, const char *directory,
     g_object_unref(test.cancellable);
 }
 
+static void run_checkpoint_case(unsigned long previous_validity, unsigned long previous_next,
+    unsigned int total, unsigned long next, unsigned long missing, unsigned long fail,
+    const char *certificate_path, const char *key_path)
+{
+    TestServer server = {.batch_mode = 1, .search_total = total, .uidnext = next,
+        .missing_uid = missing, .fail_uid = fail, .header_size = 256};
+    pthread_t thread;
+    if (start_server(&server, TEST_IMAP, 0, 0, 0, 1, 0, 0, 0,
+            certificate_path, key_path, &thread) != 0) return;
+    Account account = {"user@example.invalid", "test", "127.0.0.1", server.port,
+        "127.0.0.1", server.port, MAIL_PROVIDER_CUSTOM, MAIL_SECURITY_IMPLICIT_TLS,
+        MAIL_SECURITY_IMPLICIT_TLS, certificate_path, ""};
+    MailMessage cached[9] = {{0}}, messages[32] = {{0}};
+    for (size_t i = 0; i < 9; ++i) { cached[i].uid = i + 1; cached[i].category = MAIL_CATEGORY_PRIMARY; }
+    unsigned long validity = 0, checkpoint = 0;
+    size_t count = 0;
+    char error[256];
+    int result = network_imap_sync_checkpoint(&account, account.email, "password", 0, "INBOX",
+        cached, previous_next ? 9 : 0, previous_validity, messages, 32, &count, &validity,
+        error, sizeof(error), NULL, previous_next, &checkpoint);
+    atomic_store(&server.stop, 1);
+    assert(pthread_join(thread, NULL) == 0);
+    if (fail) assert(result != 0 && count == 0 && checkpoint == 0 && validity == 0);
+    else {
+        if (result != 0 || validity != 4242 || checkpoint != next)
+            fprintf(stderr, "checkpoint previous=%lu/%lu next=%lu total=%u: result=%d validity=%lu checkpoint=%lu error=%s\n",
+                previous_validity, previous_next, next, total, result, validity, checkpoint, error);
+        assert(result == 0 && validity == 4242 && checkpoint == next);
+        assert(count == total - (missing > 0 && missing <= total ? 1U : 0U));
+        for (size_t i = 0; i < count; ++i) assert(messages[i].is_read && messages[i].uid != missing);
+        int reused = previous_validity == 4242 && previous_next != 0;
+        unsigned int old_count = reused ? 9U - (missing > 0 && missing <= 9 ? 1U : 0U) : 0;
+        assert((unsigned int)atomic_load(&server.headers) == count - old_count);
+        assert(atomic_load(&server.discoveries) == (reused && next > previous_next ? 1 : 0));
+    }
+}
+
 int main(void)
 {
     (void)signal(SIGPIPE, SIG_IGN);
@@ -1063,6 +1248,20 @@ int main(void)
     assert(fputs("Hello attachment", smtp_attachment) >= 0);
     assert(fclose(smtp_attachment) == 0);
     create_test_certificate(certificate_path, key_path);
+    for (int flow = 1; flow <= 6; ++flow) run_oauth_flow(flow, certificate_path, key_path);
+    for (int protocol = TEST_IMAP; protocol <= TEST_SMTP; ++protocol)
+        for (int rejected = 0; rejected <= 1; ++rejected) {
+            run_extended_auth((TestProtocol)protocol, 1, 0, rejected, certificate_path, key_path);
+            run_extended_auth((TestProtocol)protocol, 1, 1, rejected, certificate_path, key_path);
+            run_extended_auth((TestProtocol)protocol, 0, 1, rejected, certificate_path, key_path);
+        }
+    run_checkpoint_case(0, 0, 9, 10, 0, 0, certificate_path, key_path);
+    run_checkpoint_case(4242, 10, 9, 10, 3, 0, certificate_path, key_path);
+    run_checkpoint_case(4242, 10, 19, 20, 11, 0, certificate_path, key_path);
+    run_checkpoint_case(4241, 10, 9, 10, 0, 0, certificate_path, key_path);
+    run_checkpoint_case(4242, 10, 19, 20, 11, 14, certificate_path, key_path);
+    run_checkpoint_case(4242, 10, 19, 20, 11, 0, certificate_path, key_path);
+
     run_auth_case(TEST_IMAP, 0, 1, certificate_path, key_path);
     run_auth_case(TEST_IMAP, 1, 1, certificate_path, key_path);
     run_auth_case(TEST_IMAP, 0, 0, certificate_path, key_path);

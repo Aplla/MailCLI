@@ -112,12 +112,13 @@ int __wrap_network_imap_authenticate(const Account *account, const char *usernam
     return 0;
 }
 
-int __wrap_network_imap_fetch_mailbox_cached(const Account *account, const char *username,
+int __wrap_network_imap_sync_checkpoint(const Account *account, const char *username,
         const char *secret, int oauth2, const char *mailbox,
         const MailMessage *cached_messages, size_t cached_count,
         unsigned long cached_uidvalidity, MailMessage *messages, size_t capacity,
-        size_t *message_count, unsigned long *uidvalidity, char *error, size_t error_size)
+        size_t *message_count, unsigned long *uidvalidity, char *error, size_t error_size, atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext)
 {
+    (void)cancel_requested; (void)cached_uidnext; if (uidnext) *uidnext = 0;
     (void)account;
     (void)username;
     (void)secret;
@@ -261,7 +262,10 @@ static int run_backup_with_passphrase(const char *operation, const char *path,
     int terminal = -1;
     pid_t child = forkpty(&terminal, NULL, NULL, NULL);
     assert(child >= 0);
-    if (child == 0) _exit(cli_config_backup_run(operation, path));
+    if (child == 0) {
+        char *args[] = {"mailcli", "config", (char *)operation, (char *)path, NULL};
+        _exit(cli_run(4, args));
+    }
 
     char output[4096] = {0};
     size_t used = 0;
@@ -395,7 +399,10 @@ static int run_backup_rejected_without_password(const char *path)
     int terminal = -1;
     pid_t child = forkpty(&terminal, NULL, NULL, NULL);
     assert(child >= 0);
-    if (child == 0) _exit(cli_config_backup_run("import", path));
+    if (child == 0) {
+        char *args[] = {"mailcli", "config", "import", (char *)path, NULL};
+        _exit(cli_run(4, args));
+    }
     char output[1024] = {0};
     size_t used = 0;
     int status = 0;

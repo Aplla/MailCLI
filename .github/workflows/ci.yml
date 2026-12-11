@@ -46,7 +46,7 @@ jobs:
             libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
             pkg-config
       - name: Build and run IMAP/SMTP test servers
-        run: make integration-test
+        run: make integration-test ALLOW_PROTOCOL_SKIP=0
 
   sanitizers:
     name: AddressSanitizer and UndefinedBehaviorSanitizer
@@ -62,3 +62,16 @@ jobs:
             pkg-config
       - name: Run sanitizer suite
         run: make asan-ubsan-test
+      - name: Run instrumented protocol servers (execution required)
+        run: make protocol-sanitizers ALLOW_PROTOCOL_SKIP=0
+      - name: Run MIME mutation corpus with sanitizers
+        run: make fuzz-smoke CFLAGS='-O1 -g -std=c17 -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Preserve failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-diagnostics
+          path: |
+            build/*.log
+            build/crash-*
+          if-no-files-found: ignore

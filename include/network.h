@@ -157,4 +157,13 @@ int network_imap_authenticate_cancelable(const Account *account, const char *use
         const char *secret, int oauth2, char *error, size_t error_size,
         atomic_bool *cancel_requested);
 
+int network_imap_sync_checkpoint(const Account *account, const char *username,
+                              const char *secret,
+                              int oauth2, const char *mailbox, const MailMessage *cached_messages,
+                              size_t cached_count, unsigned long cached_uidvalidity,
+                              MailMessage *messages, size_t capacity,
+                              size_t *message_count, unsigned long *uidvalidity,
+                              char *error, size_t error_size,
+                              atomic_bool *cancel_requested, unsigned long cached_uidnext, unsigned long *uidnext);
+
 #endif
