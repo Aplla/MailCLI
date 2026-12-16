@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recebimento-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envio-SMTP-0B7285)
-![Versão](https://img.shields.io/badge/versão-2.2.0-2F9E44)
+![Versão](https://img.shields.io/badge/versão-2.4.0-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,6 +36,8 @@ O programa se conecta a servidores IMAP e SMTP, mantém um cache local para leit
 | Interface | TUI com teclado e mouse, múltiplas contas, atualização em segundo plano e atalhos configuráveis. |
 | Idiomas | Inglês (`en_US`), português (`pt_BR`) e espanhol (`es_ES`), no CLI e na TUI. |
 
+O MailCLI 2.4.0 melhora os testes de recuperação do cache cifrado, a leitura de mensagens HTML, a indicação do cache offline, a navegação na TUI e a saída estruturada da CLI. Consulte o [changelog](CHANGELOG.md#240).
+
 O MailCLI 2.2.0 compartilha serviços de caixa postal entre CLI e TUI, executa tarefas de rede em uma fila limitada de workers e separa os módulos IMAP, SMTP e MIME. Também mantém checkpoints UIDNEXT por pasta e preserva o cache anterior quando a sincronização fica incompleta. Consulte o [changelog](CHANGELOG.md#220).
 
 O MailCLI 2.0.0 adiciona um envelope JSON comum na CLI, indicação de disponibilidade do cache, IMAP APPEND opcional por conta para Enviados e pacotes locais de fonte/binário. Falha da cópia após aceitação SMTP tem resultado próprio para evitar reenvio. Consulte [notas da versão e limitações restantes](docs/RELEASE_2.0.0.md), [JSON para scripts](docs/CLI_JSON.md) e [configuração de Enviados](docs/ENVIADOS.md).
@@ -57,14 +59,14 @@ MailCLI/
 
 ### Requisitos
 
-Linux, compilador C17 (GCC ou Clang), GNU Make e `pkg-config`. As dependências de desenvolvimento são ncursesw, SQLCipher, libcurl, json-c, OpenSSL e libsecret (Secret Service).
+Linux, compilador C17 (GCC ou Clang), GNU Make e `pkg-config`. As dependências de desenvolvimento são ncursesw, SQLCipher, libcurl, json-c, OpenSSL, libsecret e libxml2. Um provedor Secret Service ativo, como gnome-keyring, é necessário para migrar chaves antigas e acessar credenciais OAuth salvas.
 
 Em Debian e Ubuntu, instale as dependências e compile assim:
 
 ```sh
 sudo apt update
 sudo apt install -y build-essential pkg-config libncurses-dev libsqlcipher-dev \
-  libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
+  libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev libxml2-dev
 
 git clone https://github.com/Aplla/MailCLI.git
 cd MailCLI
@@ -127,11 +129,13 @@ Na caixa de entrada, as teclas `1` a `6` alternam entre Principal, Social, Promo
 
 A TUI também oferece navegação por mouse. A sincronização busca cabeçalhos em segundo plano; o conteúdo completo é carregado ao abrir cada mensagem. Consulte [atalhos e fluxo de utilização](docs/UTILIZACAO.md) para detalhes e demais ações.
 
+Na leitura, arraste para selecionar e copiar texto pelo terminal. Na composição, o corpo é um editor de várias linhas: `Enter` cria uma linha, `Shift+Enter` envia, `F2` agenda e `Esc` salva o rascunho. `F4` é uma alternativa para enviar em terminais sem suporte ao atalho modificado.
+
 ## Segurança e privacidade
 
 - As conexões IMAP, SMTP e OAuth usam TLS com validação de certificado.
 - Senhas, segredos OAuth e tokens de renovação são guardados no cofre de credenciais do sistema quando o Secret Service está disponível. Sem o cofre, credenciais OAuth não são persistidas em texto puro.
-- O banco e o cache de mensagens ficam em `~/.local/share/mailcli/` (ou em `$XDG_DATA_HOME/mailcli/`) com permissões privadas e criptografia SQLCipher; a chave aleatória fica no Secret Service. Sem acesso ao cofre, o banco não é aberto em texto puro. A criptografia não protege os dados enquanto o MailCLI está em execução; perder a chave impede recuperar o cache. Consulte [segurança e retenção](docs/CACHE_SECURITY.md).
+- O banco e o cache de mensagens ficam em `~/.local/share/mailcli/` (ou em `$XDG_DATA_HOME/mailcli/`) com permissões privadas e criptografia SQLCipher; a senha mestra do MailCLI protege a chave aleatória em um arquivo `.key` privado. Chaves antigas do Secret Service precisam ser acessadas uma vez para migração. Perder a senha impede recuperar o cache. Consulte [segurança e retenção](docs/CACHE_SECURITY.md).
 - `mailcli config export` cria um backup cifrado com AES-256-GCM e senha própria. Guarde essa senha com segurança: ela é necessária para importar o backup.
 - Não compartilhe o banco local, arquivos de backup, senhas ou tokens. O MailCLI não envia credenciais para este repositório.
 

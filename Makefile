@@ -1,10 +1,10 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
-CPPFLAGS += -Iinclude $(shell $(PKG_CONFIG) --cflags ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 openssl)
+CPPFLAGS += -Iinclude $(shell $(PKG_CONFIG) --cflags ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 libxml-2.0 openssl)
 CFLAGS ?= -O2
 CFLAGS += -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
 LDFLAGS ?=
-LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 openssl)
+LDLIBS ?= $(shell $(PKG_CONFIG) --libs ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 libxml-2.0 openssl)
 LDLIBS += -pthread
 TARGET := build/mailcli
 SOURCES := src/main.c src/cli.c src/backup.c src/cli_output.c src/ui.c src/mail_tasks.c src/mail_session.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c
@@ -44,9 +44,9 @@ debug: clean $(TARGET)
 release: CFLAGS := -O2 -DNDEBUG -std=c17 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wformat=2
 release: clean $(TARGET)
 
-$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c include/application.h include/storage.h include/provider.h include/network.h
+$(TEST_TARGET): tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/i18n.c include/application.h include/storage.h include/provider.h include/network.h include/i18n.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) -DMAILCLI_TESTING $(CFLAGS) -o $@ tests/unit/test_storage.c tests/unit/test_storage_failures.c tests/unit/test_provider.c tests/unit/test_network.c tests/unit/test_application.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/i18n.c $(LDLIBS)
 
 $(TEST_CLI_TARGET): tests/unit/test_cli_offline.c src/cli.c src/backup.c src/cli_output.c src/auth_task.c src/task_queue.c src/application.c src/mailbox_service.c src/storage.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c include/cli.h include/cli_output.h include/version.h include/application.h include/storage.h include/provider.h include/network.h include/oauth.h include/i18n.h
 	@mkdir -p $(dir $@)
@@ -67,9 +67,9 @@ $(TEST_TUI_TARGET): include/version.h include/cli_output.h include/auth_task.h i
 		-Wl,--wrap=oauth_has_refresh_token -Wl,--wrap=oauth_authorize \
 		-Wl,--wrap=network_imap_authenticate -Wl,--wrap=network_imap_authenticate_cancelable -Wl,--wrap=mail_application_apply_action_cancelable -Wl,--wrap=network_imap_fetch_message_full_cancelable -Wl,--wrap=network_imap_search_mailbox_cancelable -Wl,--wrap=network_imap_download_attachments_cancelable -Wl,--wrap=network_imap_export_message_eml_cancelable -Wl,--wrap=network_imap_sync_checkpoint_modseq -Wl,--wrap=network_smtp_send_with_copy
 
-$(TEST_PROTOCOL_TARGET): tests/integration/oauth_mock.h tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c include/oauth.h include/network.h include/provider.h include/storage.h
+$(TEST_PROTOCOL_TARGET): tests/integration/oauth_mock.h tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c include/oauth.h include/network.h include/provider.h include/storage.h include/i18n.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_PROTOCOL_TESTING -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c $(LDLIBS) -Wl,--wrap=secret_password_lookup_sync -Wl,--wrap=secret_password_store_sync
+	$(CC) $(CPPFLAGS) -DMAILCLI_PROTOCOL_TESTING -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/integration/test_protocol_tls.c src/provider.c src/network.c src/imap.c src/smtp.c src/mime.c src/oauth.c src/i18n.c $(LDLIBS) -Wl,--wrap=secret_password_lookup_sync -Wl,--wrap=secret_password_store_sync
 
 build/benchmark_backup_kdf: tests/benchmark/backup_kdf.c
 	@mkdir -p $(dir $@)
@@ -78,16 +78,17 @@ build/benchmark_backup_kdf: tests/benchmark/backup_kdf.c
 benchmark-backup-kdf: build/benchmark_backup_kdf
 	./build/benchmark_backup_kdf
 
-$(TEST_OUTPUT_TARGET): tests/unit/test_cli_output.c src/cli_output.c include/cli_output.h
+$(TEST_OUTPUT_TARGET): tests/unit/test_cli_output.c src/cli_output.c src/i18n.c include/cli_output.h include/i18n.h include/version.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_output.c src/cli_output.c $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/unit/test_cli_output.c src/cli_output.c src/i18n.c $(LDLIBS)
 
-$(TEST_AUTH_TARGET): tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c include/auth_task.h include/oauth.h include/network.h
+$(TEST_AUTH_TARGET): tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c src/i18n.c include/auth_task.h include/oauth.h include/network.h include/i18n.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c $(LDLIBS) \
+	$(CC) $(CPPFLAGS) -DMAILCLI_OAUTH_TESTING $(CFLAGS) -o $@ tests/unit/test_auth_task.c src/auth_task.c src/task_queue.c src/oauth.c src/network.c src/imap.c src/smtp.c src/mime.c src/provider.c src/i18n.c $(LDLIBS) \
 		-Wl,--wrap=oauth_authorize_ex -Wl,--wrap=network_imap_authenticate_cancelable
 
 test: build/test_task_queue $(TEST_TARGET) $(TEST_CLI_TARGET) $(TEST_TUI_TARGET) $(TEST_OUTPUT_TARGET) $(TEST_AUTH_TARGET) $(TARGET)
+	$(PYTHON) tests/unit/test_i18n_catalog.py
 	./build/test_task_queue
 	./$(TEST_TARGET)
 	./$(TEST_CLI_TARGET)

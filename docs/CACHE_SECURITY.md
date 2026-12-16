@@ -37,28 +37,46 @@ backups ou cópias antigas em SSDs.
 ## Proteção em repouso
 
 O banco, o índice FTS5, WAL e journals são criptografados por SQLCipher. Cada
-arquivo recebe uma chave aleatória de 256 bits gerada pelo OpenSSL e guardada no
-Secret Service. O registro é associado ao caminho do banco por um identificador
-SHA-256; a chave não é escrita no banco, em arquivo auxiliar ou nos argumentos
-da CLI. Buffers de chave da aplicação são limpos após configurar a conexão e
-`cipher_memory_security` é habilitado. O banco e os temporários de migração usam
-permissão 0600, e o diretório de dados usa 0700.
+banco recebe uma chave aleatória de 256 bits. Uma senha mestra criada na primeira
+abertura protege a chave em `mailcli.sqlite3.key` com PBKDF2-HMAC-SHA256
+(600 mil iterações, salt de 16 bytes) e AES-256-GCM (nonce de 12 bytes). O
+arquivo de chave tem permissão 0600 e precisa acompanhar o banco em backups.
+A senha é solicitada quando o MailCLI abre o cache, sem eco no terminal.
+`cipher_memory_security` é habilitado. O diretório de dados usa 0700.
 
-O cofre bloqueado, indisponível, sem a chave de um banco já cifrado, ou uma chave
-incorreta faz a abertura falhar. Não há fallback para SQLite em claro. Na primeira
+Senha incorreta, arquivo `.key` ausente ou chave antiga indisponível fazem a
+abertura falhar. Não há fallback para SQLite em claro. Caches antigos exigem
+acesso único à chave guardada no Secret Service para criar o arquivo `.key`.
+Na primeira
 abertura, um banco SQLite legado é exportado para um arquivo SQLCipher temporário
 no mesmo diretório; só depois da exportação, fechamento e `fsync` a migração troca
 o arquivo por `rename`. Um lock file privado serializa a preparação e migração
 entre processos MailCLI. Uma interrupção antes da troca preserva o banco original;
 o temporário da exportação já contém dados cifrados, nunca uma cópia em claro.
 
-A chave não tem mecanismo próprio de exportação ou recuperação. Se o item do
-Secret Service for perdido, o cache cifrado não pode ser recuperado; o usuário
-precisa restaurar a chave do cofre ou remover o cache e sincronizar novamente
-quando tiver acesso à conta. O MailCLI não remove nem substitui automaticamente
-um banco cifrado cuja chave esteja ausente. O banco não está incluído no backup
+A senha mestra não tem mecanismo próprio de recuperação. Se a senha ou o arquivo
+`.key` for perdido, o cache cifrado não pode ser recuperado. O MailCLI não remove
+nem substitui automaticamente um banco cifrado cuja chave esteja ausente. O banco não está incluído no backup
 de configurações: consulte [BACKUP.md](BACKUP.md). Anexos e EML exportados são
 arquivos separados e não são cifrados pelo SQLCipher.
+
+### Cópia e restauração do cache
+
+Feche todas as instâncias do MailCLI antes de copiar ou restaurar. Guarde juntos
+`mailcli.sqlite3` e `mailcli.sqlite3.key`, preservando o nome e as permissões
+privadas. Se existirem `mailcli.sqlite3-wal` e `mailcli.sqlite3-shm`, inclua-os
+na mesma cópia: transações recentes podem estar apenas no WAL. Guarde a cópia e
+a senha mestra em lugares seguros e separados. O backup de configurações do
+MailCLI não substitui esta cópia.
+
+Para restaurar, feche o MailCLI, faça uma cópia de segurança dos arquivos atuais
+e recoloque o conjunto salvo no diretório de dados do mesmo usuário. Confirme
+que o diretório é privado (`0700`) e que o banco e o `.key` só podem ser lidos
+pelo usuário (`0600`). Abra `mailcli accounts` e forneça a senha mestra da cópia.
+Se a abertura falhar, preserve os arquivos atuais e os restaurados para
+diagnóstico; não crie uma chave nova sobre o banco antigo. Uma cópia feita
+enquanto o programa está aberto precisa de um snapshot SQLite/SQLCipher
+consistente, não de cópia isolada dos arquivos.
 
 Essa proteção reduz a exposição de cópias do banco e do disco quando a sessão
 está encerrada. Não protege contra root, malware no processo autenticado, captura

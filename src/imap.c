@@ -18,6 +18,7 @@
 #include <pthread.h>
 
 #include "network_internal.h"
+#include "i18n.h"
 
 int network_parse_imap_fetch_flags(const char *line, unsigned long *uid,
                                    int *is_read, int *is_starred)
@@ -75,7 +76,7 @@ int network_imap_download_attachments_cancelable(const Account *account, const c
     if (error && error_size) error[0] = '\0';
     if (!account || !mailbox || !directory || !filenames || !capacity || !count || !uid ||
         stat(directory, &directory_info) != 0 || !S_ISDIR(directory_info.st_mode)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Pasta de destino inválida.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Pasta de destino inválida."));
         return -1;
     }
     if (!network_initialize()) return -1;
@@ -118,12 +119,12 @@ int network_imap_download_attachments_cancelable(const Account *account, const c
     curl_easy_cleanup(curl);
     return 0;
 no_attachments:
-    if (error && error_size) (void)snprintf(error, error_size, "Esta mensagem não contém anexos para baixar.");
+    if (error && error_size) (void)snprintf(error, error_size, _("Esta mensagem não contém anexos para baixar."));
     free(response.data);
     curl_easy_cleanup(curl);
     return -1;
 attachment_fail:
-    if (error && error_size && !error[0]) (void)snprintf(error, error_size, "Não foi possível baixar os anexos da mensagem.");
+    if (error && error_size && !error[0]) (void)snprintf(error, error_size, _("Não foi possível baixar os anexos da mensagem."));
     free(response.data);
     curl_easy_cleanup(curl);
     return -1;
@@ -150,12 +151,12 @@ int network_imap_export_message_eml_cancelable(const Account *account, const cha
     if (error != NULL && error_size > 0) error[0] = '\0';
     if (account == NULL || mailbox == NULL || directory == NULL || uid == 0 ||
         filename == NULL || filename_size == 0 || stat(directory, &info) != 0 || !S_ISDIR(info.st_mode)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Pasta de destino inválida.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Pasta de destino inválida."));
         return -1;
     }
     if (!network_initialize() || (curl = curl_easy_init()) == NULL) {
         if (error && error_size) (void)snprintf(error, error_size,
-            "Não foi possível iniciar a conexão IMAP para exportar a mensagem.");
+            _("Não foi possível iniciar a conexão IMAP para exportar a mensagem."));
         return -1;
     }
     if (operation_cancelled(cancel_requested, error, error_size) ||
@@ -185,7 +186,7 @@ int network_imap_export_message_eml_cancelable(const Account *account, const cha
     int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
         S_IRUSR | S_IWUSR);
     if (descriptor < 0) {
-        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível criar o arquivo .eml.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Não foi possível criar o arquivo .eml."));
         goto eml_fail;
     }
     size_t written = 0;
@@ -205,7 +206,7 @@ int network_imap_export_message_eml_cancelable(const Account *account, const cha
     return 0;
 eml_fail:
     if (error && error_size && error[0] == '\0')
-        (void)snprintf(error, error_size, "Não foi possível exportar a mensagem como .eml.");
+        (void)snprintf(error, error_size, _("Não foi possível exportar a mensagem como .eml."));
     free(response.data);
     curl_easy_cleanup(curl);
     return -1;
@@ -299,14 +300,14 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
     if (error && error_size) error[0] = '\0';
     if (account == NULL || messages == NULL || message_count == NULL || uidvalidity == NULL || capacity == 0) return -1;
     if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
         return -1;
     }
     if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
     for (size_t i = 0; i < MAILCLI_INBOX_LIMIT; ++i) uid_categories[i] = MAIL_CATEGORY_UNKNOWN;
     if (cached_count > MAILCLI_INBOX_LIMIT) cached_count = MAILCLI_INBOX_LIMIT;
     if (!network_initialize()) {
-        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível iniciar libcurl.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Não foi possível iniciar libcurl."));
         return -1;
     }
     curl = curl_easy_init();
@@ -338,7 +339,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
             condstore_supported
                 ? "STATUS \"%s\" (UIDVALIDITY UIDNEXT HIGHESTMODSEQ)"
                 : "STATUS \"%s\" (UIDVALIDITY UIDNEXT)", encoded_status_mailbox) >= (int)sizeof(status_command)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Nome de pasta IMAP não aceito.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Nome de pasta IMAP não aceito."));
         goto fail;
     }
     (void)curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, status_command);
@@ -355,16 +356,16 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
         result = curl_easy_perform(curl);
     }
     if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
         goto fail;
     }
     if (result != CURLE_OK || response.failed || response.data == NULL) {
-        if (error && error_size) (void)snprintf(error, error_size, "IMAP STATUS: %s", curl_easy_strerror(result));
+        if (error && error_size) (void)snprintf(error, error_size, _("IMAP STATUS: %s"), curl_easy_strerror(result));
         goto fail;
     }
     char *validity = strcasestr(response.data, "UIDVALIDITY ");
     if (validity == NULL) {
-        if (error && error_size) (void)snprintf(error, error_size, "O servidor não retornou UIDVALIDITY para a pasta.");
+        if (error && error_size) (void)snprintf(error, error_size, _("O servidor não retornou UIDVALIDITY para a pasta."));
         goto fail;
     }
     validity += strlen("UIDVALIDITY ");
@@ -373,7 +374,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
     unsigned long parsed_validity = strtoul(validity, &validity_end, 10);
     if (validity_end == validity || parsed_validity == 0 || errno == ERANGE ||
         parsed_validity > UINT32_MAX) {
-        if (error && error_size) (void)snprintf(error, error_size, "UIDVALIDITY IMAP inválido.");
+        if (error && error_size) (void)snprintf(error, error_size, _("UIDVALIDITY IMAP inválido."));
         goto fail;
     }
     unsigned long parsed_next = 0;
@@ -422,7 +423,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
             (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
             result = curl_easy_perform(curl);
             if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-                if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+                if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
                 goto fail;
             }
             if (result != CURLE_OK || response.failed) goto fail;
@@ -457,20 +458,20 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
         (void)curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
         result = curl_easy_perform(curl);
         if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-            if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+            if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
             goto fail;
         }
         if (result != CURLE_OK) {
-            if (error && error_size && !error[0]) (void)snprintf(error, error_size, "IMAP SEARCH: %s", curl_easy_strerror(result));
+            if (error && error_size && !error[0]) (void)snprintf(error, error_size, _("IMAP SEARCH: %s"), curl_easy_strerror(result));
             goto fail;
         }
         if (response.failed) {
-            if (error && error_size) (void)snprintf(error, error_size, "Resposta IMAP excedeu o limite permitido.");
+            if (error && error_size) (void)snprintf(error, error_size, _("Resposta IMAP excedeu o limite permitido."));
             goto fail;
         }
         if (parse_imap_search_uids(&response, uids, capacity, &uid_count) != 0) {
             if (error && error_size) (void)snprintf(error, error_size,
-                "IMAP SEARCH: resposta ausente ou lista UID inválida; cache anterior preservado.");
+                _("IMAP SEARCH: resposta ausente ou lista UID inválida; cache anterior preservado."));
             goto fail;
         }
         if (incremental && parsed_next > cached_uidnext) {
@@ -523,7 +524,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
             int written = snprintf(uid_set + uid_set_length, sizeof(uid_set) - uid_set_length,
                 "%s%lu", uid_set_length ? "," : "", uid);
             if (written < 0 || (size_t)written >= sizeof(uid_set) - uid_set_length) {
-                if (error && error_size) (void)snprintf(error, error_size, "Lista UID excedeu o limite interno.");
+                if (error && error_size) (void)snprintf(error, error_size, _("Lista UID excedeu o limite interno."));
                 goto fail;
             }
             uid_set_length += (size_t)written;
@@ -566,12 +567,12 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
                 result = curl_easy_perform(curl);
             }
             if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-                if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+                if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
                 goto fail;
             }
             if (result != CURLE_OK || response.failed || response.data == NULL) {
                 if (error && error_size) (void)snprintf(error, error_size,
-                    "IMAP FETCH FLAGS: %s", response.failed ? "resposta excedeu o limite" : curl_easy_strerror(result));
+                    _("IMAP FETCH FLAGS: %s"), response.failed ? "resposta excedeu o limite" : curl_easy_strerror(result));
                 goto fail;
             }
             const char *line = response.data;
@@ -599,13 +600,13 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
                     char *modseq = strcasestr(line_buffer, "MODSEQ (");
                     if (changed_since_fetch && parsed_flags == 1 && modseq == NULL) {
                         if (error && error_size) (void)snprintf(error, error_size,
-                            "Resposta IMAP CONDSTORE sem MODSEQ; cache anterior preservado.");
+                            _("Resposta IMAP CONDSTORE sem MODSEQ; cache anterior preservado."));
                         goto fail;
                     }
                     if (modseq != NULL) {
                         if (parsed_flags != 1) {
                             if (error && error_size) (void)snprintf(error, error_size,
-                                "Resposta IMAP CONDSTORE inválida; cache anterior preservado.");
+                                _("Resposta IMAP CONDSTORE inválida; cache anterior preservado."));
                             goto fail;
                         }
                         modseq += strlen("MODSEQ (");
@@ -615,7 +616,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
                         if (end == modseq || errno == ERANGE || value > INT64_MAX ||
                             (*end != ')' && *end != ' ' && *end != '\t')) {
                             if (error && error_size) (void)snprintf(error, error_size,
-                                "Resposta IMAP MODSEQ inválida; cache anterior preservado.");
+                                _("Resposta IMAP MODSEQ inválida; cache anterior preservado."));
                             goto fail;
                         }
                         if (value > parsed_highestmodseq)
@@ -627,7 +628,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
             for (size_t j = 0; j < cached_count; ++j) {
                 if (cached_flags_requested[j] && !cached_flags_valid[j] && !changed_since_fetch) {
                     if (error && error_size) (void)snprintf(error, error_size,
-                        "Resposta IMAP FLAGS incompleta para UID %lu.", cached_messages[j].uid);
+                        _("Resposta IMAP FLAGS incompleta para UID %lu."), cached_messages[j].uid);
                     goto fail;
                 }
             }
@@ -644,7 +645,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
     for (size_t batch_start = 0; batch_start < uid_count;
          batch_start += MAIL_IMAP_FETCH_BATCH_SIZE) {
       if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-          if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+          if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
           goto fail;
       }
       size_t batch_end = batch_start + MAIL_IMAP_FETCH_BATCH_SIZE;
@@ -717,7 +718,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
         } while (running > 0);
       }
       if (cancel_requested != NULL && atomic_load(cancel_requested)) {
-          if (error && error_size) (void)snprintf(error, error_size, "Sincronização cancelada.");
+          if (error && error_size) (void)snprintf(error, error_size, _("Sincronização cancelada."));
           goto fail;
       }
       int remaining = 0;
@@ -742,7 +743,7 @@ int network_imap_sync_checkpoint_modseq(const Account *account, const char *user
                 fetch_responses[index].failed, fetch_responses[index].data != NULL)) {
             if (error && error_size)
                 (void)snprintf(error, error_size,
-                    "Sincronização incompleta: falha no cabeçalho UID %lu; cache anterior preservado.", uid);
+                    _("Sincronização incompleta: falha no cabeçalho UID %lu; cache anterior preservado."), uid);
             goto fail;
         } else {
           size_t output_index = *message_count;
@@ -782,7 +783,7 @@ fail:
     *message_count = 0;
     *uidvalidity = 0;
     if (error && error_size && error[0] == '\0')
-        (void)snprintf(error, error_size, "Não foi possível concluir a sincronização IMAP; cache anterior preservado.");
+        (void)snprintf(error, error_size, _("Não foi possível concluir a sincronização IMAP; cache anterior preservado."));
     return failure_status;
 }
 int network_imap_sync_checkpoint(const Account *account, const char *username,
@@ -849,8 +850,8 @@ int network_imap_fetch_message(const Account *account, const char *username, con
     result = curl_easy_perform(curl);
     if (result != CURLE_OK || response.failed || response.data == NULL) {
         if (error && error_size)
-            (void)snprintf(error, error_size, "%s", response.failed
-                ? "A resposta da mensagem excedeu o limite permitido."
+            (void)snprintf(error, error_size, _("%s"), response.failed
+                ? _("A resposta da mensagem excedeu o limite permitido.")
                 : curl_easy_strerror(result));
         goto fail;
     }
@@ -903,8 +904,8 @@ int network_imap_fetch_message_full_cancelable(const Account *account, const cha
     result = curl_easy_perform(curl);
     if (result != CURLE_OK || response.failed || response.data == NULL) {
         if (error != NULL && error_size > 0)
-            (void)snprintf(error, error_size, "%s", response.failed
-                ? "A resposta da mensagem excedeu o limite permitido."
+            (void)snprintf(error, error_size, _("%s"), response.failed
+                ? _("A resposta da mensagem excedeu o limite permitido.")
                 : curl_easy_strerror(result));
         goto full_fail;
     }
@@ -964,14 +965,14 @@ int network_imap_search_mailbox_cancelable(const Account *account, const char *u
         message_count == NULL || capacity == 0 || query[0] == '\0' ||
         strlen(query) > 128 || strpbrk(query, "\r\n") != NULL) {
         if (error != NULL && error_size > 0)
-            (void)snprintf(error, error_size, "Termo de busca remoto inválido.");
+            (void)snprintf(error, error_size, _("Termo de busca remoto inválido."));
         return -1;
     }
     if (capacity > MAILCLI_INBOX_LIMIT) capacity = MAILCLI_INBOX_LIMIT;
     for (const unsigned char *p = (const unsigned char *)query; *p; ++p) {
         if (*p < 0x20 || *p == 0x7f) {
             if (error != NULL && error_size > 0)
-                (void)snprintf(error, error_size, "O termo contém caracteres de controle.");
+                (void)snprintf(error, error_size, _("O termo contém caracteres de controle."));
             return -1;
         }
     }
@@ -987,7 +988,7 @@ int network_imap_search_mailbox_cancelable(const Account *account, const char *u
     }
     if (used + 2 >= sizeof(command)) {
         if (error != NULL && error_size > 0)
-            (void)snprintf(error, error_size, "Termo de busca muito longo para o servidor.");
+            (void)snprintf(error, error_size, _("Termo de busca muito longo para o servidor."));
         goto search_cleanup;
     }
     command[used++] = '\"';
@@ -996,12 +997,12 @@ int network_imap_search_mailbox_cancelable(const Account *account, const char *u
         curl_easy_setopt(search_curl, CURLOPT_WRITEDATA, &response) != CURLE_OK ||
         curl_easy_perform(search_curl) != CURLE_OK || response.failed || response.data == NULL) {
         if (error != NULL && error_size > 0)
-            (void)snprintf(error, error_size, "Não foi possível pesquisar no servidor IMAP.");
+            (void)snprintf(error, error_size, _("Não foi possível pesquisar no servidor IMAP."));
         goto search_cleanup;
     }
     if (parse_imap_search_uids(&response, uids, capacity, &uid_count) != 0) {
         if (error && error_size) (void)snprintf(error, error_size,
-            "IMAP SEARCH: resposta ausente ou lista UID inválida.");
+            _("IMAP SEARCH: resposta ausente ou lista UID inválida."));
         goto search_cleanup;
     }
     free(response.data);
@@ -1063,7 +1064,7 @@ int network_imap_search_mailbox_cancelable(const Account *account, const char *u
             if (results[index] != CURLE_OK || fetched[index].failed || fetched[index].data == NULL) {
                 if (error != NULL && error_size > 0)
                     (void)snprintf(error, error_size,
-                        "Busca incompleta: falha no cabeçalho UID %lu; resultados descartados.",
+                        _("Busca incompleta: falha no cabeçalho UID %lu; resultados descartados."),
                         uids[newest_index]);
                 goto search_cleanup;
             }
@@ -1091,7 +1092,7 @@ search_cleanup:
     if (result != 0) {
         *message_count = 0;
         if (error != NULL && error_size > 0 && error[0] == '\0')
-            (void)snprintf(error, error_size, "Não foi possível concluir a busca IMAP; resultados descartados.");
+            (void)snprintf(error, error_size, _("Não foi possível concluir a busca IMAP; resultados descartados."));
     }
     return result;
 }
@@ -1273,8 +1274,8 @@ static int imap_list_mailboxes_internal(const Account *account, const char *user
     if (result != 0 || *count == 0 || (discover_sent && sent_mailbox[0] == '\0')) {
         if (error && error_size && !error[0])
             (void)snprintf(error, error_size, discover_sent
-                ? "O servidor não informou uma pasta com o atributo SPECIAL-USE \\Sent."
-                : "Não foi possível listar as pastas IMAP.");
+                ? _("O servidor não informou uma pasta com o atributo SPECIAL-USE \\Sent.")
+                : _("Não foi possível listar as pastas IMAP."));
         return -1;
     }
     return 0;
@@ -1335,7 +1336,7 @@ int network_imap_message_action_mailbox_cancelable(const Account *account, const
     default: return -1;
     }
     if (!network_initialize()) {
-        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível iniciar libcurl.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Não foi possível iniciar libcurl."));
         return -1;
     }
     curl = curl_easy_init();
@@ -1352,7 +1353,7 @@ int network_imap_message_action_mailbox_cancelable(const Account *account, const
     result = curl_easy_perform(curl);
     if (result != CURLE_OK) {
         if (error && error_size)
-            (void)snprintf(error, error_size, "%s", curl_error[0] ? curl_error : curl_easy_strerror(result));
+            (void)snprintf(error, error_size, _("%s"), curl_error[0] ? curl_error : curl_easy_strerror(result));
         goto fail_action;
     }
     curl_easy_cleanup(curl);

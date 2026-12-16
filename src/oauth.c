@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "oauth.h"
+#include "i18n.h"
 #include "network.h"
 #include <errno.h>
 #include <time.h>
@@ -79,8 +80,8 @@ static int oauth_wait(int fd, int milliseconds)
 
 static void oauth_notify(const char *message)
 {
-    if (operation && operation->notify) operation->notify(operation->context, message);
-    else fprintf(stderr, "%s\n", message);
+    if (operation && operation->notify) operation->notify(operation->context, _(message));
+    else fprintf(stderr, "%s\n", _(message));
 }
 
 time_t oauth_access_deadline(time_t now, long expires_in)
@@ -222,7 +223,7 @@ static char *form(CURL *c, const char *s)
     return curl_easy_escape(c, s, 0);
 }
 static void set_error(char *e, size_t n, const char *s)
-{ if (e && n) (void)snprintf(e, n, "%s", s); }
+{ if (e && n) (void)snprintf(e, n, "%s", _(s)); }
 static void account_key(const char *email, char key[512])
 {
     size_t i = 0;
@@ -245,14 +246,14 @@ static int secret_put(const char *email, const char *kind, const char *value)
         return 0;
     }
     if (error && g_error_matches(error, SECRET_ERROR, SECRET_ERROR_IS_LOCKED))
-        (void)snprintf(secret_store_error, sizeof(secret_store_error), "O cofre de credenciais está bloqueado. Desbloqueie-o e tente novamente.");
+        (void)snprintf(secret_store_error, sizeof(secret_store_error), "%s", _("O cofre de credenciais está bloqueado. Desbloqueie-o e tente novamente."));
     else if (error && error->domain == G_DBUS_ERROR &&
              (error->code == G_DBUS_ERROR_SERVICE_UNKNOWN || error->code == G_DBUS_ERROR_NAME_HAS_NO_OWNER))
-        (void)snprintf(secret_store_error, sizeof(secret_store_error), "O serviço do cofre de credenciais não está disponível nesta sessão.");
+        (void)snprintf(secret_store_error, sizeof(secret_store_error), "%s", _("O serviço do cofre de credenciais não está disponível nesta sessão."));
     else if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED))
-        (void)snprintf(secret_store_error, sizeof(secret_store_error), "O aplicativo não tem permissão para acessar o cofre de credenciais.");
+        (void)snprintf(secret_store_error, sizeof(secret_store_error), "%s", _("O aplicativo não tem permissão para acessar o cofre de credenciais."));
     else
-        (void)snprintf(secret_store_error, sizeof(secret_store_error), "Não foi possível gravar no cofre. Verifique se ele está instalado e desbloqueado.");
+        (void)snprintf(secret_store_error, sizeof(secret_store_error), "%s", _("Não foi possível gravar no cofre. Verifique se ele está instalado e desbloqueado."));
     if (error) g_error_free(error);
     return -1;
 }
@@ -445,7 +446,7 @@ static int read_confirmation_code(char *code, size_t capacity)
     struct termios old, hidden;
     if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &old) != 0) return -1;
     hidden = old; hidden.c_lflag &= (tcflag_t)~ECHO;
-    fputs("Código de confirmação Yandex: ", stderr); fflush(stderr);
+    fputs(_("Código de confirmação Yandex: "), stderr); fflush(stderr);
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden) != 0) return -1;
     int ok = fgets(code, (int)capacity, stdin) != NULL;
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); fputc('\n', stderr);
@@ -491,7 +492,7 @@ static int yandex_code(const Account *a, const char *client_secret, char *access
         char oauth_code[96] = {0};
         oauth_error_code(out.data, oauth_code, sizeof(oauth_code));
         if (strcmp(oauth_code, "resposta inválida") != 0 && oauth_code[0] != '\0')
-            (void)snprintf(error, ecap, "Yandex recusou a autorização (%s).", oauth_code);
+            (void)snprintf(error, ecap, _("Yandex recusou a autorização (%s)."), oauth_code);
         else set_error(error,ecap,"Yandex recusou o código ou as permissões do aplicativo.");
     }
     wipe_memory(body,sizeof(body));
@@ -589,9 +590,9 @@ static int browser_code(const Account *a, const char *client_secret, char *acces
             hint = " O endereço de retorno não corresponde ao aplicativo de computador configurado.";
         if (error && ecap) {
             if (description[0])
-                (void)snprintf(error, ecap, "Google OAuth recusou a troca do código (HTTP %ld, %s): %s.%s", out.status, code, description, hint);
+                (void)snprintf(error, ecap, _("Google OAuth recusou a troca do código (HTTP %ld, %s): %s.%s"), out.status, code, description, hint);
             else
-                (void)snprintf(error, ecap, "Google OAuth recusou a troca do código (HTTP %ld, %s).%s", out.status, code, hint);
+                (void)snprintf(error, ecap, _("Google OAuth recusou a troca do código (HTTP %ld, %s).%s"), out.status, code, hint);
         }
     } else {
         set_error(error, ecap, "Google respondeu sem access_token válido.");
@@ -621,7 +622,7 @@ static int device_code(const Account *a, const char *client_secret, char *access
         char code[96] = {0};
         oauth_error_code(out.data, code, sizeof(code));
         if (code[0] && strcmp(code, "resposta inválida") != 0)
-            (void)snprintf(error, ecap, "Microsoft OAuth recusou a solicitação (%s).", code);
+            (void)snprintf(error, ecap, _("Microsoft OAuth recusou a solicitação (%s)."), code);
         else set_error(error,ecap,"Microsoft não iniciou o login por código de dispositivo.");
         clear_http(&out);curl_easy_cleanup(c);return -1;
     }
@@ -656,7 +657,7 @@ static int device_code(const Account *a, const char *client_secret, char *access
         }
     char device[2048], notice[768];
     (void)snprintf(device,sizeof(device),"%s",dc);
-    (void)snprintf(notice, sizeof(notice), "Abra %s e informe o código %s (limite %d segundos).", uri, uc, expires);
+    (void)snprintf(notice, sizeof(notice), _("Abra %s e informe o código %s (limite %d segundos)."), uri, uc, expires);
     oauth_notify(notice);
     json_object_put(o);
     char *clientid=form(c,a->oauth_client_id), *dev=form(c,device);
@@ -673,7 +674,7 @@ static int device_code(const Account *a, const char *client_secret, char *access
         if (ename && strcmp(ename,"authorization_pending")!=0 && strcmp(ename,"slow_down")!=0) {
             char safe_code[96] = {0};
             oauth_error_code(result.data, safe_code, sizeof(safe_code));
-            (void)snprintf(error, ecap, "Microsoft OAuth recusou a autorização (%s).", safe_code);
+            (void)snprintf(error, ecap, _("Microsoft OAuth recusou a autorização (%s)."), safe_code);
             json_object_put(err);clear_http(&result);break;
         }
         if (ename && strcmp(ename,"slow_down")==0 && interval <= 55) interval += 5;

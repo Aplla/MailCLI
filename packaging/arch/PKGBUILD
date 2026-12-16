@@ -1,11 +1,12 @@
 pkgname=mailcli
-pkgver=2.3.0
+pkgver=2.4.0
 pkgrel=1
 pkgdesc='Terminal email client for Linux'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Aplla/MailCLI'
 license=('GPL-3.0-or-later')
-depends=('curl' 'glib2' 'ncurses' 'sqlcipher' 'json-c' 'openssl' 'libsecret')
+depends=('curl' 'glib2' 'ncurses' 'sqlcipher' 'json-c' 'openssl' 'libsecret' 'libxml2')
+optdepends=('gnome-keyring: access existing cache keys and OAuth credentials in Secret Service')
 makedepends=('gcc' 'make' 'pkgconf')
 # Release tags are published as v<version>; the VCS source is pinned to that tag.
 source=("git+${url}.git#tag=v${pkgver}")

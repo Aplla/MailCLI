@@ -395,8 +395,101 @@ static void test_sent_copy_result(sqlite3 *db, Account *account)
     assert(storage_feature_delete(db, account->email, "preferences", "sent-mailbox") == 0);
 }
 
+static void test_editor_buffer(void)
+{
+    char body[8193] = "aé\nz";
+    size_t length = strlen(body), cursor = 3;
+    editor_delete(body, &length, &cursor, 1);
+    assert(strcmp(body, "a\nz") == 0 && cursor == 1);
+    assert(editor_insert(body, &length, &cursor, "é", 2) == 0);
+    assert(strcmp(body, "aé\nz") == 0 && cursor == 3);
+    editor_delete(body, &length, &cursor, 0);
+    assert(strcmp(body, "aéz") == 0);
+    size_t row = 0;
+    int column = 0;
+    editor_position("ab\ncd", 5, 3, 4, &row, &column);
+    assert(row == 1 && column == 0);
+    assert(editor_offset_on_row("ab\ncd", 5, 4, 1, 1) == 4);
+    length = 8192;
+    assert(editor_insert(body, &length, &cursor, "x", 1) == -1);
+}
+
+static void test_sidebar_layout(void)
+{
+    assert(sidebar_width(19, 120) == 0);
+    assert(sidebar_width(24, 120) == 24);
+    assert(sidebar_width(40, 160) == 30);
+    assert(sidebar_nav_row(NAV_INBOX, 24) == 3);
+    assert(sidebar_nav_row(NAV_TRASH, 24) == 13);
+    assert(sidebar_nav_row(NAV_INBOX, 40) == 5);
+    assert(sidebar_nav_row(NAV_PURCHASES, 40) == 12);
+    assert(sidebar_nav_row(NAV_TRASH, 40) == 17);
+    for (int rows = 20; rows <= 40; ++rows) {
+        for (int nav = 0; nav < NAV_COUNT; ++nav) {
+            int row = sidebar_nav_row(nav, rows);
+            assert(row > 1 && row < rows - 6);
+            assert(row != sidebar_add_row(rows));
+            for (int other = nav + 1; other < NAV_COUNT; ++other)
+                assert(row != sidebar_nav_row(other, rows));
+        }
+    }
+}
+
+static void test_date_filter_without_global_locale_change(void)
+{
+    char key[11];
+    const char *locale_before = setlocale(LC_TIME, NULL);
+    char saved_locale[128];
+    (void)snprintf(saved_locale, sizeof(saved_locale), "%s",
+        locale_before != NULL ? locale_before : "");
+    assert(ui_message_date_key("Fri, 11 Dec 2026 01:11:56 +0000", key) == 0);
+    assert(strcmp(key, "2026-12-11") == 0);
+    assert(ui_message_date_key("29 Feb 2024 10:00", key) == 0);
+    assert(strcmp(key, "2024-02-29") == 0);
+    assert(ui_message_date_key("29 Feb 2025 10:00", key) != 0);
+    assert(ui_message_date_key("not a date", key) != 0);
+    const char *locale_after = setlocale(LC_TIME, NULL);
+    assert(locale_after != NULL && strcmp(saved_locale, locale_after) == 0);
+}
+
+static void test_scrolled_thread_count(void)
+{
+    struct winsize size = {.ws_row = 30, .ws_col = 120};
+    int terminal = -1;
+    pid_t child = forkpty(&terminal, NULL, NULL, &size);
+    assert(child >= 0);
+    if (child == 0) {
+        (void)setenv("TERM", "xterm-256color", 1);
+        assert(initscr() != NULL);
+        inbox_message_count = inbox_visible_count = 2;
+        inbox_visible_messages[0] = 0;
+        inbox_visible_messages[1] = 1;
+        inbox_thread_counts[0] = 1;
+        inbox_thread_counts[1] = 3;
+        inbox_threaded = 1;
+        inbox_scroll = inbox_selected = 1;
+        (void)snprintf(inbox_messages[1].subject, sizeof(inbox_messages[1].subject),
+            "Grouped subject");
+        draw_screen(30, 120, 1);
+        char row[120];
+        assert(mvinnstr(6, 0, row, sizeof(row) - 1) != ERR);
+        endwin();
+        _exit(strstr(row, "Grouped subject") != NULL && strstr(row, "3") != NULL ? 0 : 1);
+    }
+    char output[2048];
+    while (read(terminal, output, sizeof(output)) > 0) {}
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    (void)close(terminal);
+}
+
 int main(void)
 {
+    test_editor_buffer();
+    test_sidebar_layout();
+    test_date_filter_without_global_locale_change();
+    test_scrolled_thread_count();
     char path[] = "/tmp/mailcli-tui-offline-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
@@ -423,10 +516,14 @@ int main(void)
 
     struct winsize size = {.ws_row = 24, .ws_col = 100};
     int terminal = -1;
+    int ready[2];
+    assert(pipe(ready) == 0);
     assert(mail_tasks_shutdown() == 0);
     pid_t child = forkpty(&terminal, NULL, NULL, &size);
     assert(child >= 0);
     if (child == 0) {
+        close(ready[0]);
+        alarm(5);
         (void)setenv("TERM", "xterm-256color", 1);
         (void)setlocale(LC_ALL, "C.UTF-8");
         sqlite3 *child_db = NULL;
@@ -437,10 +534,22 @@ int main(void)
         if (!session.offline || inbox_message_count != 1 ||
             inbox_messages[0].uid != 73 || strcmp(inbox_messages[0].body, "Cached body") != 0)
             _exit(52);
+        char edited[8193] = {0};
+        if (write(ready[1], "!", 1) != 1) _exit(53);
+        close(ready[1]);
+        int action = edit_message_body(child_db, account.email, "test@example.org",
+            "Subject", "", "", edited);
+        if (action != EDITOR_SEND || strcmp(edited, "A\n\nB") != 0) _exit(54);
         endwin();
         sqlite3_close(child_db);
         _exit(0);
     }
+    close(ready[1]);
+    char signal_byte;
+    assert(read(ready[0], &signal_byte, 1) == 1);
+    close(ready[0]);
+    const char *keys = "A\r\rB\033[13;2u";
+    assert(write(terminal, keys, strlen(keys)) == (ssize_t)strlen(keys));
     char buffer[512];
     while (read(terminal, buffer, sizeof(buffer)) > 0) {}
     close(terminal);

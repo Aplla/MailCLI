@@ -6,8 +6,8 @@ The integration review compared GMime 3/4 and libetpan. GMime offers a dedicated
 
 | Part or encoding | Current behavior |
 | --- | --- |
-| `text/plain` | Displayed; UTF-8 and US-ASCII are accepted directly; other named charsets are converted with GLib when supported, with the original decoded bytes used if conversion fails. |
-| `text/html` | A small HTML-to-text converter handles common block tags, a limited entity set, and removes `head`, `style`, and `script` content. Used when no usable plain-text alternative is available. |
+| `text/plain` | Displayed; UTF-8 and US-ASCII are accepted directly; other named charsets are converted with GLib when supported, with the original decoded bytes used if conversion fails. Outlook-style conditional markers are removed without treating other literal tags as HTML. |
+| `text/html` | libxml2 parses the markup, comments, and character entities; a bounded text walker emits readable paragraph, table-row, list-item and preformatted-line breaks and omits `head`, `style`, `script`, `template`, and SVG content. Used when no usable plain-text alternative is available. CSS layout is not rendered. |
 | `multipart/*` | Recurses through parts up to 8 levels. Boundary markers must occur at line starts and have a valid line-ending/closing suffix. |
 | `7bit`, `8bit`, `binary` | Copied as-is within the input's existing size limits. |
 | `base64` | Ignores MIME whitespace; requires complete, correctly padded quartets and rejects invalid characters or output overflow. |
@@ -17,6 +17,11 @@ The integration review compared GMime 3/4 and libetpan. GMime offers a dedicated
 Unknown transfer encodings, malformed Base64/quoted-printable data, incomplete multipart bodies, and unsupported text encodings are not fully decoded. For malformed encoded text, display extraction returns no body; attachment download fails rather than writing a silently truncated file. A message body is bounded by the existing IMAP response limits. Each saved attachment is limited to 10 MiB decoded data; the complete fetched message is limited to 14 MiB.
 
 The parser does not currently implement all RFC 2231 parameter combinations, RFC 2047 encoded words in arbitrary MIME header fields, `message/rfc822` semantics, binary-to-text charset conversion, or full HTML rendering. These cases should be treated as unsupported/limited, not as a claim of full MIME conformance. The test corpus is under `tests/fixtures/mime/`; the simulated IMAP TLS test also exercises binary attachment bytes and boundary-like text.
+
+When opening a message online, the TUI requests the full body even when a short
+preview is cached. The cache format cannot prove that a preview is complete;
+offline reading remains limited to the stored text and its visible availability
+marker.
 
 ## Corpus and fuzzing
 

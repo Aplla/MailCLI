@@ -48,6 +48,9 @@ int mail_mailbox_load(sqlite3 *db, const char *email, const char *mailbox,
     snapshot->status = storage_messages_load_checkpoint_modseq(db, email, mailbox, messages, capacity,
         &snapshot->count, &snapshot->uidvalidity, &snapshot->uidnext,
         &snapshot->highestmodseq);
+    if (snapshot->status == 0 && messages != NULL)
+        for (size_t i = 0; i < snapshot->count && i < capacity; ++i)
+            network_sanitize_display_text(messages[i].body);
     return snapshot->status;
 }
 

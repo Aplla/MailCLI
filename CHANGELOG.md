@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.4.0
+
+- Exercise the real master-passphrase key-file path with disposable caches: wrong passphrase, missing key file, interrupted plaintext migration and recovery; document consistent backup and restore of the database, key file and WAL.
+- Improve HTML-to-text list, table and preformatted-line rendering; request the full message body when opening a message online because a short cached preview cannot prove completeness.
+- Make offline cache limits visible in CLI and TUI, fix scrolled conversation counts and clip narrow-screen help bars; parse message dates without changing the process-wide locale.
+- Expose typed JSON data for filter and template lists and the version; prevent unrelated message text that resembles JSON from being treated as structured data.
+- Test GCC and Clang on Ubuntu 22.04 and 24.04, verify release checksums and Debian payload, and correct the installed manual's cache-encryption description.
+
+- Complete English, Portuguese, and Spanish translations for CLI and TUI messages, JSON diagnostics, cache and OAuth prompts, and network errors; add automatic catalog and three-language CLI checks.
+- Rework the TUI mailbox sidebar as a continuous panel with grouped navigation, clearer selection and account controls anchored at the bottom; align mouse hit testing with the displayed sidebar width.
+- Parse HTML message parts with libxml2 and remove leaked conditional-comment markers from plain-text and entity-escaped content; update build and package dependencies without changing the release version.
+- Allow native terminal text selection in the message reader and replace line-by-line composition with a multiline editor, draft autosave, and Shift+Enter to send; retain F4 as a terminal compatibility shortcut and F2 for scheduling.
+- Apply Unicode frames consistently to human-readable CLI lines, notices, errors, message bodies, and cache-open failures; keep JSON/CSV output unframed for scripts.
+- Ask for a MailCLI master passphrase when opening the cache, wrap its random SQLCipher key in a private authenticated `.key` file, and migrate existing Secret Service keys on first access. Keep gnome-keyring optional for legacy keys and OAuth credentials.
+- Preserve SQLite `user_version` while exporting plaintext caches to SQLCipher and recover the schema version of encrypted caches already exported without that metadata.
+
+- Report the specific Secret Service, missing-key, filesystem, or SQLCipher migration error when the encrypted cache cannot be opened, without falling back to plaintext.
+
+- Remove invisible HTML formatting controls from converted message bodies while preserving emoji joiners, decode common HTML symbols, and wrap displayed message text at word boundaries.
+- Improve message reading hierarchy with a prominent subject, aligned sender/date fields, a divider, and a wider body margin.
+
+- Refine the TUI inbox layout with a narrower sidebar, cleaner sender labels, less crowded message rows, compact cache markers, and shorter status/help bars.
+
 ## 2.3.0
 
 - Add local FTS5 search over cached sender, subject, date, and available body text; expose typed JSON arrays for account, contact, folder, inbox, and search results.

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define SQLITE_HAS_CODEC
 #include "storage.h"
+#include "i18n.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,10 +13,12 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <unistd.h>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/evp.h>
+#include <openssl/err.h>
 #include <libsecret/secret.h>
 
 static const char schema[] =
@@ -29,6 +32,19 @@ static const char schema[] =
     "tls_ca_file TEXT NOT NULL DEFAULT '', oauth_client_id TEXT NOT NULL DEFAULT '',"
     "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
     ");";
+
+static _Thread_local char storage_error_text[512];
+
+const char *storage_last_error(void)
+{
+    return storage_error_text[0] != '\0' ? storage_error_text : _("Falha ao acessar o cache local.");
+}
+
+static void record_storage_error(const char *message)
+{
+    (void)snprintf(storage_error_text, sizeof(storage_error_text), "%s",
+        _(message != NULL ? message : "Falha ao acessar o cache local."));
+}
 
 static const char feature_schema[] =
     "CREATE TABLE IF NOT EXISTS feature_records ("
@@ -45,10 +61,17 @@ static int exec_sql(sqlite3 *db, const char *sql)
     char *message = NULL;
     int result = sqlite3_exec(db, sql, NULL, NULL, &message);
     if (result != SQLITE_OK) {
-        fprintf(stderr, "Erro SQLite: %s\n", message != NULL ? message : sqlite3_errmsg(db));
+        record_storage_error(message != NULL ? message : sqlite3_errmsg(db));
+        fprintf(stderr, _("Erro SQLite: %s\n"), message != NULL ? message : sqlite3_errmsg(db));
         sqlite3_free(message);
     }
     return result == SQLITE_OK ? 0 : -1;
+}
+
+static void set_storage_failure(char *output, size_t capacity, const char *message)
+{
+    if (output == NULL || capacity == 0) return;
+    (void)snprintf(output, capacity, "%s", _(message != NULL ? message : "falha desconhecida"));
 }
 
 static int copy_column(sqlite3_stmt *statement, int column, char *output, size_t capacity);
@@ -116,26 +139,41 @@ static int cache_key_attribute(const char *path, char output[65])
 static const char test_cache_key[] =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 #endif
-static int cache_key_load(const char *path, char key[65])
+static int cache_key_load(const char *path, char key[65], char *failure, size_t failure_capacity)
 {
 #ifdef MAILCLI_TESTING
     (void)path;
+    (void)failure;
+    (void)failure_capacity;
     memcpy(key, test_cache_key, sizeof(test_cache_key));
     return 0;
 #else
     char attribute[65];
     GError *error = NULL;
     char *stored;
-    if (cache_key_attribute(path, attribute) != 0) return -1;
+    if (cache_key_attribute(path, attribute) != 0) {
+        set_storage_failure(failure, failure_capacity, "não foi possível identificar o banco no cofre");
+        return -1;
+    }
     stored = secret_password_lookup_sync(&cache_key_schema, NULL, &error,
         "database", attribute, NULL);
     if (error != NULL) {
+        if (error->domain == G_DBUS_ERROR &&
+            (error->code == G_DBUS_ERROR_SERVICE_UNKNOWN ||
+             error->code == G_DBUS_ERROR_NAME_HAS_NO_OWNER)) {
+            set_storage_failure(failure, failure_capacity,
+                "o Secret Service (org.freedesktop.secrets) não está ativo; instale e inicie um provedor como gnome-keyring");
+        } else if (failure != NULL && failure_capacity > 0) {
+            (void)snprintf(failure, failure_capacity, _("Secret Service: %s"), error->message);
+        }
         if (stored != NULL) secret_password_free(stored);
         g_error_free(error);
         return -1;
     }
     if (stored == NULL) return 1;
     if (strlen(stored) != 64) {
+        set_storage_failure(failure, failure_capacity,
+            "o cofre contém uma chave de cache inválida; o banco foi preservado");
         secret_password_free(stored);
         return -1;
     }
@@ -145,33 +183,175 @@ static int cache_key_load(const char *path, char key[65])
 #endif
 }
 
-static int cache_key_create(const char *path, char key[65])
+#define CACHE_KEY_FILE_SIZE 116
+static char process_cache_path[PATH_MAX];
+static char process_cache_key[65];
+#ifdef MAILCLI_TESTING
+static int test_real_cache_flow;
+static int test_stop_cache_migration;
+static char test_cache_passphrase[512];
+
+void storage_test_cache_flow(const char *passphrase, int stop_migration)
+{
+    test_real_cache_flow = passphrase != NULL;
+    test_stop_cache_migration = stop_migration;
+    OPENSSL_cleanse(test_cache_passphrase, sizeof(test_cache_passphrase));
+    if (passphrase != NULL)
+        (void)snprintf(test_cache_passphrase, sizeof(test_cache_passphrase), "%s", passphrase);
+    OPENSSL_cleanse(process_cache_key, sizeof(process_cache_key));
+    process_cache_path[0] = '\0';
+}
+#endif
+
+static int read_cache_passphrase(const char *prompt, char passphrase[512])
 {
 #ifdef MAILCLI_TESTING
-    (void)path;
-    memcpy(key, test_cache_key, sizeof(test_cache_key));
-    return 0;
+    (void)prompt;
+    if (!test_real_cache_flow || test_cache_passphrase[0] == '\0') return -1;
+    (void)snprintf(passphrase, 512, "%s", test_cache_passphrase);
+    return strlen(passphrase) >= 12 ? 0 : -2;
 #else
-    static const char hex[] = "0123456789abcdef";
-    unsigned char random_key[32];
-    char attribute[65];
-    GError *error = NULL;
-    int result = -1;
-    if (cache_key_attribute(path, attribute) != 0 || RAND_bytes(random_key, sizeof(random_key)) != 1)
+    int fd = open("/dev/tty", O_RDWR | O_CLOEXEC);
+    struct termios original, hidden;
+    if (fd < 0 || tcgetattr(fd, &original) != 0) {
+        if (fd >= 0) close(fd);
         return -1;
-    for (size_t i = 0; i < sizeof(random_key); ++i) {
-        key[i * 2] = hex[random_key[i] >> 4];
-        key[i * 2 + 1] = hex[random_key[i] & 0x0f];
     }
-    key[64] = '\0';
-    if (secret_password_store_sync(&cache_key_schema, SECRET_COLLECTION_DEFAULT,
-            "MailCLI encrypted cache key", key, NULL, &error,
-            "database", attribute, NULL)) result = 0;
-    if (error != NULL) g_error_free(error);
-    OPENSSL_cleanse(random_key, sizeof(random_key));
+    hidden = original;
+    hidden.c_lflag &= (tcflag_t)~ECHO;
+    if (tcsetattr(fd, TCSAFLUSH, &hidden) != 0) { close(fd); return -1; }
+    (void)write(fd, prompt, strlen(prompt));
+    size_t used = 0;
+    int valid = 1;
+    for (;;) {
+        char byte;
+        ssize_t got = read(fd, &byte, 1);
+        if (got <= 0) { valid = 0; break; }
+        if (byte == '\n' || byte == '\r') break;
+        if (used + 1 >= 512) { valid = 0; break; }
+        passphrase[used++] = byte;
+    }
+    passphrase[used] = '\0';
+    (void)tcsetattr(fd, TCSAFLUSH, &original);
+    (void)write(fd, "\n", 1);
+    close(fd);
+    if (!valid) return -1;
+    return used >= 12 ? 0 : -2;
+#endif
+}
+
+static int cache_key_path(const char *path, char output[PATH_MAX])
+{
+    int written = snprintf(output, PATH_MAX, "%s.key", path);
+    return written >= 0 && written < PATH_MAX ? 0 : -1;
+}
+
+static int derive_cache_wrap_key(const char *passphrase, const unsigned char *salt,
+                                 unsigned char key[32])
+{
+    return PKCS5_PBKDF2_HMAC(passphrase, (int)strlen(passphrase), salt, 16,
+        600000, EVP_sha256(), 32, key) == 1 ? 0 : -1;
+}
+
+/* 8-byte magic, 16-byte salt, 12-byte nonce, 16-byte tag, 64-byte ciphertext. */
+static int cache_key_file_load(const char *path, char key[65])
+{
+    char filename[PATH_MAX], passphrase[512] = {0};
+    unsigned char record[CACHE_KEY_FILE_SIZE], wrap_key[32] = {0};
+    int result = -1;
+    if (cache_key_path(path, filename) != 0) return -1;
+    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 1 : -1;
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size != CACHE_KEY_FILE_SIZE || (info.st_mode & 077) != 0 ||
+        read(fd, record, sizeof(record)) != (ssize_t)sizeof(record) ||
+        memcmp(record, "MCLIKEY1", 8) != 0) goto done;
+    if (read_cache_passphrase(_("Senha mestra do MailCLI: "), passphrase) != 0 ||
+        derive_cache_wrap_key(passphrase, record + 8, wrap_key) != 0) goto done;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int used = 0, final = 0;
+    if (ctx != NULL && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_DecryptInit_ex(ctx, NULL, NULL, wrap_key, record + 24) == 1 &&
+        EVP_DecryptUpdate(ctx, (unsigned char *)key, &used, record + 52, 64) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, record + 36) == 1 &&
+        EVP_DecryptFinal_ex(ctx, (unsigned char *)key + used, &final) == 1 && used + final == 64) {
+        key[64] = '\0';
+        result = 0;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+done:
+    close(fd);
+    OPENSSL_cleanse(passphrase, sizeof(passphrase));
+    OPENSSL_cleanse(wrap_key, sizeof(wrap_key));
+    OPENSSL_cleanse(record, sizeof(record));
     if (result != 0) OPENSSL_cleanse(key, 65);
     return result;
-#endif
+}
+
+static int fsync_parent_directory(const char *path);
+
+static int cache_key_file_store(const char *path, const char key[65],
+                                char *failure, size_t failure_capacity)
+{
+    char filename[PATH_MAX], temporary[PATH_MAX], passphrase[512] = {0}, again[512] = {0};
+    unsigned char record[CACHE_KEY_FILE_SIZE] = {0}, wrap_key[32] = {0};
+    int result = -1, fd = -1;
+    set_storage_failure(failure, failure_capacity,
+        "não foi possível criar o arquivo .key da senha mestra; o cache foi preservado");
+    if (cache_key_path(path, filename) != 0) goto done;
+    int read_result = read_cache_passphrase(
+        _("Crie a senha mestra do MailCLI (mínimo 12 caracteres): "), passphrase);
+    if (read_result == -2) {
+        set_storage_failure(failure, failure_capacity,
+            "a senha mestra precisa ter pelo menos 12 caracteres; o cache foi preservado");
+        goto done;
+    }
+    if (read_result != 0) goto done;
+    read_result = read_cache_passphrase(_("Confirme a senha mestra: "), again);
+    if (read_result != 0 || strcmp(passphrase, again) != 0) {
+        set_storage_failure(failure, failure_capacity,
+            "a confirmação da senha mestra não confere; o cache foi preservado");
+        goto done;
+    }
+    memcpy(record, "MCLIKEY1", 8);
+    if (RAND_bytes(record + 8, 16) != 1 || RAND_bytes(record + 24, 12) != 1 ||
+        derive_cache_wrap_key(passphrase, record + 8, wrap_key) != 0) goto done;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int used = 0, final = 0;
+    int encrypted = ctx != NULL &&
+        EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_EncryptInit_ex(ctx, NULL, NULL, wrap_key, record + 24) == 1 &&
+        EVP_EncryptUpdate(ctx, record + 52, &used, (const unsigned char *)key, 64) == 1 &&
+        EVP_EncryptFinal_ex(ctx, record + 52 + used, &final) == 1 && used + final == 64 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, record + 36) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!encrypted) goto done;
+    int written = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", filename);
+    if (written < 0 || (size_t)written >= sizeof(temporary)) goto done;
+    fd = mkstemp(temporary);
+    if (fd < 0 || fchmod(fd, 0600) != 0 ||
+        write(fd, record, sizeof(record)) != (ssize_t)sizeof(record) ||
+        fsync(fd) != 0) {
+        if (fd >= 0) (void)close(fd);
+        unlink(temporary);
+        goto done;
+    }
+    if (close(fd) != 0) {
+        fd = -1;
+        unlink(temporary);
+        goto done;
+    }
+    fd = -1;
+    if (rename(temporary, filename) != 0) { unlink(temporary); goto done; }
+    if (fsync_parent_directory(filename) != 0) goto done;
+    result = 0;
+done:
+    OPENSSL_cleanse(passphrase, sizeof(passphrase));
+    OPENSSL_cleanse(again, sizeof(again));
+    OPENSSL_cleanse(wrap_key, sizeof(wrap_key));
+    OPENSSL_cleanse(record, sizeof(record));
+    return result;
 }
 
 static int fsync_parent_directory(const char *path)
@@ -193,52 +373,241 @@ static int fsync_parent_directory(const char *path)
     return result;
 }
 
-static int prepare_encrypted_database(const char *path, char key[65])
+static int unlock_cache_key(const char *path, int exists, int plaintext, char key[65],
+                            char *failure, size_t failure_capacity)
+{
+#ifdef MAILCLI_TESTING
+    if (!test_real_cache_flow) {
+        (void)exists; (void)plaintext; (void)failure; (void)failure_capacity;
+        return cache_key_load(path, key, NULL, 0);
+    }
+#endif
+    if (strcmp(process_cache_path, path) == 0 && process_cache_key[0] != '\0') {
+        memcpy(key, process_cache_key, 65);
+        return 0;
+    }
+    int result = cache_key_file_load(path, key);
+    if (result < 0) {
+        set_storage_failure(failure, failure_capacity,
+            "senha mestra incorreta, indisponível ou arquivo .key inválido; o cache foi preservado");
+        return -1;
+    }
+    if (result == 1) {
+        if (exists && !plaintext) {
+            int old_key_status = cache_key_load(path, key, failure, failure_capacity);
+            if (old_key_status == 1) {
+                set_storage_failure(failure, failure_capacity,
+                    "a chave original do cache não foi encontrada no Secret Service");
+                return -1;
+            }
+            if (old_key_status < 0) {
+                return -1;
+            }
+            sqlite3 *check = NULL;
+            int verified = sqlite3_open_v2(path, &check, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW,
+                NULL) == SQLITE_OK && sqlite3_key(check, key, 64) == SQLITE_OK;
+            if (verified) {
+                sqlite3_stmt *statement = NULL;
+                verified = sqlite3_prepare_v2(check, "PRAGMA user_version", -1,
+                    &statement, NULL) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW;
+                sqlite3_finalize(statement);
+            }
+            if (check != NULL) sqlite3_close(check);
+            if (!verified) {
+                set_storage_failure(failure, failure_capacity,
+                    "a chave antiga não abre o cache; o arquivo foi preservado");
+                return -1;
+            }
+        } else {
+            static const char hex[] = "0123456789abcdef";
+            unsigned char random_key[32];
+            if (RAND_bytes(random_key, sizeof(random_key)) != 1) return -1;
+            for (size_t i = 0; i < sizeof(random_key); ++i) {
+                key[i * 2] = hex[random_key[i] >> 4];
+                key[i * 2 + 1] = hex[random_key[i] & 15];
+            }
+            key[64] = '\0';
+            OPENSSL_cleanse(random_key, sizeof(random_key));
+        }
+        if (cache_key_file_store(path, key, failure, failure_capacity) != 0) return -1;
+        if (fsync_parent_directory(path) != 0) {
+            set_storage_failure(failure, failure_capacity,
+                "não foi possível sincronizar o arquivo .key da senha mestra; o cache foi preservado");
+            return -1;
+        }
+    }
+    if (strlen(path) >= sizeof(process_cache_path)) return -1;
+    memcpy(process_cache_path, path, strlen(path) + 1);
+    memcpy(process_cache_key, key, 65);
+    return 0;
+}
+
+static int database_user_version(sqlite3 *db, int *version)
+{
+    sqlite3_stmt *statement = NULL;
+    int result = sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &statement, NULL);
+    if (result == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW) {
+        *version = sqlite3_column_int(statement, 0);
+        result = SQLITE_OK;
+    } else result = SQLITE_ERROR;
+    sqlite3_finalize(statement);
+    return result == SQLITE_OK ? 0 : -1;
+}
+
+static int schema_has(sqlite3 *db, const char *table, const char *column)
+{
+    sqlite3_stmt *statement = NULL;
+    int found = 0;
+    int result;
+    if (column == NULL) {
+        result = sqlite3_prepare_v2(db,
+            "SELECT 1 FROM sqlite_master WHERE name=? LIMIT 1", -1, &statement, NULL);
+        if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, table, -1, SQLITE_STATIC);
+    } else {
+        result = sqlite3_prepare_v2(db,
+            "SELECT 1 FROM pragma_table_info(?) WHERE name=? LIMIT 1", -1, &statement, NULL);
+        if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, table, -1, SQLITE_STATIC);
+        if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, column, -1, SQLITE_STATIC);
+    }
+    if (result == SQLITE_OK) {
+        result = sqlite3_step(statement);
+        found = result == SQLITE_ROW;
+    }
+    sqlite3_finalize(statement);
+    return result == SQLITE_ROW || result == SQLITE_DONE ? found : -1;
+}
+
+/* sqlcipher_export copies schema and rows but not SQLite's user_version header. */
+static int recover_exported_schema_version(sqlite3 *db)
+{
+    int has_cache = schema_has(db, "mailbox_cache", NULL);
+    if (has_cache < 0) return -1;
+    if (has_cache == 0) {
+        int accounts = schema_has(db, "accounts", NULL);
+        if (accounts <= 0) return accounts == 0 ? 0 : -1;
+        static const struct { const char *column; int version; } account_stages[] = {
+            {"oauth_client_id", 4}, {"tls_ca_file", 3}, {"provider", 2}
+        };
+        for (size_t i = 0; i < sizeof(account_stages) / sizeof(account_stages[0]); ++i) {
+            int present = schema_has(db, "accounts", account_stages[i].column);
+            if (present < 0) return -1;
+            if (present) return account_stages[i].version;
+        }
+        return 1;
+    }
+    static const struct { const char *table, *column; int version; } stages[] = {
+        {"mailbox_cache", "highestmodseq", 15},
+        {"cached_messages_fts", NULL, 14},
+        {"mailbox_cache", "uidnext", 13},
+        {"feature_records", NULL, 12},
+        {"cached_messages", "category", 11},
+        {"local_drafts", "attachment_path", 10},
+        {"local_drafts", "in_reply_to", 9},
+        {"cached_messages", "message_id", 8},
+        {"cached_messages", "is_read", 7},
+        {"local_drafts", NULL, 6}
+    };
+    for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        int present = schema_has(db, stages[i].table, stages[i].column);
+        if (present < 0) return -1;
+        if (present) return stages[i].version;
+    }
+    return 5;
+}
+
+static int prepare_encrypted_database(const char *path, char key[65],
+                                     char *failure, size_t failure_capacity)
 {
     char lock_path[PATH_MAX], temporary[PATH_MAX] = {0};
     sqlite3 *source = NULL;
     int lock_fd = -1, temp_fd = -1, result = -1;
     int written = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    set_storage_failure(failure, failure_capacity,
+        "falha ao bloquear o cache ou preparar sua migração");
     if (written < 0 || (size_t)written >= sizeof(lock_path)) return -1;
     lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
-    if (lock_fd < 0 || fchmod(lock_fd, S_IRUSR | S_IWUSR) != 0 || flock(lock_fd, LOCK_EX) != 0)
+    if (lock_fd < 0 || fchmod(lock_fd, S_IRUSR | S_IWUSR) != 0 || flock(lock_fd, LOCK_EX) != 0) {
+        (void)snprintf(failure, failure_capacity, _("não foi possível bloquear o cache: %s"), strerror(errno));
         goto done;
+    }
 
     struct stat info;
     int exists = 0, plaintext = 0;
-    if (read_database_header(path, &info, &exists, &plaintext) != 0) goto done;
-    int key_result = cache_key_load(path, key);
-    if (key_result < 0 || (key_result == 1 && exists && !plaintext)) goto done;
-    if (key_result == 1 && cache_key_create(path, key) != 0) {
-        fprintf(stderr, "Não foi possível criar a chave do cache no cofre do sistema.\n");
+    if (read_database_header(path, &info, &exists, &plaintext) != 0) {
+        (void)snprintf(failure, failure_capacity, _("não foi possível ler o arquivo do cache: %s"), strerror(errno));
         goto done;
     }
+    if (unlock_cache_key(path, exists, plaintext, key, failure, failure_capacity) != 0) goto done;
     if (!exists || !plaintext) { result = 0; goto done; }
     if (sqlite3_open_v2(path, &source, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX |
-            SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) goto done;
+            SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
+        set_storage_failure(failure, failure_capacity, source != NULL ? sqlite3_errmsg(source) : "falha ao abrir o banco legado");
+        goto done;
+    }
     (void)sqlite3_busy_timeout(source, 5000);
+    int source_version;
+    if (database_user_version(source, &source_version) != 0) {
+        set_storage_failure(failure, failure_capacity, "não foi possível ler a versão do banco legado");
+        goto done;
+    }
     if (sqlite3_exec(source, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
-            NULL, NULL, NULL) != SQLITE_OK) goto done;
+            NULL, NULL, NULL) != SQLITE_OK) {
+        set_storage_failure(failure, failure_capacity, sqlite3_errmsg(source));
+        goto done;
+    }
     written = snprintf(temporary, sizeof(temporary), "%s.migrating.XXXXXX", path);
     if (written < 0 || (size_t)written >= sizeof(temporary)) goto done;
     temp_fd = mkstemp(temporary);
-    if (temp_fd < 0 || fchmod(temp_fd, S_IRUSR | S_IWUSR) != 0) goto done;
+    if (temp_fd < 0 || fchmod(temp_fd, S_IRUSR | S_IWUSR) != 0) {
+        set_storage_failure(failure, failure_capacity, strerror(errno));
+        goto done;
+    }
     close(temp_fd);
     temp_fd = -1;
     char *attach = sqlite3_mprintf("ATTACH DATABASE %Q AS encrypted KEY %Q", temporary, key);
-    if (attach == NULL) goto done;
+    if (attach == NULL) {
+        set_storage_failure(failure, failure_capacity, "memória insuficiente ao preparar o banco criptografado");
+        goto done;
+    }
     int sql_result = sqlite3_exec(source, attach, NULL, NULL, NULL);
     sqlite3_free(attach);
     if (sql_result != SQLITE_OK ||
-        sqlite3_exec(source, "SELECT sqlcipher_export('encrypted'); DETACH DATABASE encrypted;",
-            NULL, NULL, NULL) != SQLITE_OK) goto done;
-    if (sqlite3_close(source) != SQLITE_OK) { source = NULL; goto done; }
+        sqlite3_exec(source, "SELECT sqlcipher_export('encrypted');",
+            NULL, NULL, NULL) != SQLITE_OK) {
+        set_storage_failure(failure, failure_capacity, sqlite3_errmsg(source));
+        goto done;
+    }
+    char *version_sql = sqlite3_mprintf("PRAGMA encrypted.user_version=%d", source_version);
+    if (version_sql == NULL || sqlite3_exec(source, version_sql, NULL, NULL, NULL) != SQLITE_OK) {
+        set_storage_failure(failure, failure_capacity, sqlite3_errmsg(source));
+        sqlite3_free(version_sql);
+        goto done;
+    }
+    sqlite3_free(version_sql);
+    if (sqlite3_exec(source, "DETACH DATABASE encrypted;", NULL, NULL, NULL) != SQLITE_OK) {
+        set_storage_failure(failure, failure_capacity, sqlite3_errmsg(source));
+        goto done;
+    }
+    if (sqlite3_close(source) != SQLITE_OK) {
+        source = NULL;
+        set_storage_failure(failure, failure_capacity, "não foi possível fechar o banco legado após a exportação");
+        goto done;
+    }
     source = NULL;
     temp_fd = open(temporary, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (temp_fd < 0 || fsync(temp_fd) != 0) goto done;
+    if (temp_fd < 0 || fsync(temp_fd) != 0) {
+        set_storage_failure(failure, failure_capacity, strerror(errno));
+        goto done;
+    }
     close(temp_fd);
     temp_fd = -1;
-    if (rename(temporary, path) != 0 || fsync_parent_directory(path) != 0) goto done;
+#ifdef MAILCLI_TESTING
+    if (test_stop_cache_migration) _exit(79);
+#endif
+    if (rename(temporary, path) != 0 || fsync_parent_directory(path) != 0) {
+        set_storage_failure(failure, failure_capacity, strerror(errno));
+        goto done;
+    }
     result = 0;
 done:
     if (source != NULL) sqlite3_close(source);
@@ -279,21 +648,28 @@ int storage_open(sqlite3 **db, const char *path)
 {
     int result;
     char key[65] = {0};
+    char preparation_failure[512] = {0};
     sqlite3_stmt *version_statement = NULL;
     int schema_version = 0;
+    int recovered_version = 0;
     int path_status;
     struct stat path_info;
     if (db == NULL || path == NULL) return -1;
+    set_storage_failure(preparation_failure, sizeof(preparation_failure), "falha desconhecida");
+    storage_error_text[0] = '\0';
     *db = NULL;
-    if (prepare_encrypted_database(path, key) != 0) {
+    if (prepare_encrypted_database(path, key, preparation_failure, sizeof(preparation_failure)) != 0) {
         OPENSSL_cleanse(key, sizeof(key));
-        fprintf(stderr, "Não foi possível desbloquear ou preparar o cache criptografado.\n");
+        char message[sizeof(storage_error_text)];
+        (void)snprintf(message, sizeof(message),
+            _("Não foi possível desbloquear ou preparar o cache criptografado: %s."), preparation_failure);
+        record_storage_error(message);
         return -1;
     }
     path_status = lstat(path, &path_info);
     if ((path_status == 0 && !S_ISREG(path_info.st_mode)) ||
         (path_status != 0 && errno != ENOENT)) {
-        fprintf(stderr, "O caminho do banco é inválido ou não é um arquivo regular.\n");
+        record_storage_error("O caminho do banco é inválido ou não é um arquivo regular.");
         return -1;
     }
     result = sqlite3_open_v2(path, db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -301,7 +677,7 @@ int storage_open(sqlite3 **db, const char *path)
     if (result == SQLITE_OK) result = sqlite3_key(*db, key, 64);
     OPENSSL_cleanse(key, sizeof(key));
     if (result != SQLITE_OK) {
-        fprintf(stderr, "Não foi possível abrir o banco: %s\n", *db != NULL ? sqlite3_errmsg(*db) : "erro de alocação");
+        record_storage_error(*db != NULL ? sqlite3_errmsg(*db) : "Não foi possível alocar o banco.");
         if (*db != NULL) sqlite3_close(*db);
         *db = NULL;
         return -1;
@@ -312,7 +688,9 @@ int storage_open(sqlite3 **db, const char *path)
         return -1;
     }
     if (chmod(path, S_IRUSR | S_IWUSR) != 0) {
-        fprintf(stderr, "Não foi possível restringir as permissões do banco: %s\n", strerror(errno));
+        char message[sizeof(storage_error_text)];
+        (void)snprintf(message, sizeof(message), _("Não foi possível restringir as permissões do banco: %s"), strerror(errno));
+        record_storage_error(message);
         sqlite3_close(*db);
         *db = NULL;
         return -1;
@@ -324,17 +702,34 @@ int storage_open(sqlite3 **db, const char *path)
     else result = SQLITE_ERROR;
     sqlite3_finalize(version_statement);
     if (result != SQLITE_OK || schema_version > 15) {
-        fprintf(stderr, "Versão do banco mailcli não suportada.\n");
+        record_storage_error("Versão do banco mailcli não suportada ou não pôde ser lida.");
         sqlite3_close(*db);
         *db = NULL;
         return -1;
+    }
+    if (schema_version == 0) {
+        schema_version = recover_exported_schema_version(*db);
+        if (schema_version < 0) {
+            record_storage_error("Não foi possível identificar a versão do esquema do cache.");
+            sqlite3_close(*db);
+            *db = NULL;
+            return -1;
+        }
+        recovered_version = schema_version != 0;
     }
     if (exec_sql(*db, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;") != 0) {
         sqlite3_close(*db);
         *db = NULL;
         return -1;
     }
-    if (schema_version == 15) return 0;
+    if (schema_version == 15) {
+        if (recovered_version && exec_sql(*db, "PRAGMA user_version=15;") != 0) {
+            sqlite3_close(*db);
+            *db = NULL;
+            return -1;
+        }
+        return 0;
+    }
     if (
         exec_sql(*db, "BEGIN IMMEDIATE;") != 0 || exec_sql(*db, schema) != 0 ||
         (schema_version == 1 && exec_sql(*db,
@@ -787,7 +1182,7 @@ int storage_account_remove(sqlite3 *db, const char *email)
     result = sqlite3_prepare_v2(db, "DELETE FROM accounts WHERE email=? COLLATE NOCASE", -1, &statement, NULL);
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 1, email, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_step(statement);
-    if (result != SQLITE_DONE) fprintf(stderr, "Não foi possível remover a conta: %s\n", sqlite3_errmsg(db));
+    if (result != SQLITE_DONE) fprintf(stderr, _("Não foi possível remover a conta: %s\n"), sqlite3_errmsg(db));
     else if (sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
     sqlite3_finalize(statement);
     return result == SQLITE_DONE ? 0 : -1;
@@ -805,7 +1200,7 @@ int storage_account_set_ca_file(sqlite3 *db, const char *email, const char *ca_f
     if (result == SQLITE_OK) result = sqlite3_bind_text(statement, 2, email, -1, SQLITE_TRANSIENT);
     if (result == SQLITE_OK) result = sqlite3_step(statement);
     if (result == SQLITE_DONE && sqlite3_changes(db) == 0) result = SQLITE_NOTFOUND;
-    if (result != SQLITE_DONE) fprintf(stderr, "Não foi possível atualizar o certificado CA: %s\n", sqlite3_errmsg(db));
+    if (result != SQLITE_DONE) fprintf(stderr, _("Não foi possível atualizar o certificado CA: %s\n"), sqlite3_errmsg(db));
     sqlite3_finalize(statement);
     return result == SQLITE_DONE ? 0 : -1;
 }
@@ -844,7 +1239,7 @@ int storage_accounts_print(sqlite3 *db)
     int result = sqlite3_prepare_v2(db, "SELECT email,display_name,imap_host,imap_port,smtp_host,smtp_port FROM accounts ORDER BY email", -1, &statement, NULL);
     int found = 0;
     if (result != SQLITE_OK) return -1;
-    puts("E-mail                         IMAP                    SMTP");
+    puts(_("E-mail                         IMAP                    SMTP"));
     while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
         (void)printf("%-30s %s:%d %s:%d\n",
             (const char *)sqlite3_column_text(statement, 0),
@@ -852,8 +1247,8 @@ int storage_accounts_print(sqlite3 *db)
             (const char *)sqlite3_column_text(statement, 4), sqlite3_column_int(statement, 5));
         found++;
     }
-    if (result != SQLITE_DONE) fprintf(stderr, "Erro ao listar contas: %s\n", sqlite3_errmsg(db));
-    else if (found == 0) puts("(nenhuma conta cadastrada)");
+    if (result != SQLITE_DONE) fprintf(stderr, _("Erro ao listar contas: %s\n"), sqlite3_errmsg(db));
+    else if (found == 0) puts(_("(nenhuma conta cadastrada)"));
     sqlite3_finalize(statement);
     return result == SQLITE_DONE ? 0 : -1;
 }

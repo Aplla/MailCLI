@@ -1,4 +1,5 @@
 #include "network.h"
+#include "i18n.h"
 
 #include <curl/curl.h>
 #include <glib.h>
@@ -199,7 +200,7 @@ int configure_curl_cancellation(CURL *curl, atomic_bool *cancel_requested)
 int operation_cancelled(atomic_bool *cancel_requested, char *error, size_t size)
 {
     if (cancel_requested == NULL || !atomic_load(cancel_requested)) return 0;
-    if (error && size) (void)snprintf(error, size, "Operação cancelada.");
+    if (error && size) (void)snprintf(error, size, _("Operação cancelada."));
     return 1;
 }
 
@@ -225,11 +226,11 @@ static int authenticate(const char *host, int port, MailSecurity security, const
 
     if (error != NULL && error_size > 0) error[0] = '\0';
     if (!valid_host(host) || username == NULL || secret == NULL || secret[0] == '\0' || port < 1 || port > 65535) {
-        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, "Configuração de servidor inválida.");
+        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, _("Configuração de servidor inválida."));
         return -1;
     }
     if (security != MAIL_SECURITY_IMPLICIT_TLS && security != MAIL_SECURITY_STARTTLS) {
-        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, "Modo TLS não reconhecido.");
+        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, _("Modo TLS não reconhecido."));
         return -1;
     }
     if (protocol == MAIL_PROTOCOL_IMAP)
@@ -237,13 +238,13 @@ static int authenticate(const char *host, int port, MailSecurity security, const
     else
         scheme = security == MAIL_SECURITY_IMPLICIT_TLS ? "smtps" : "smtp";
     if (snprintf(url, sizeof(url), "%s://%s:%d/", scheme, host, port) >= (int)sizeof(url)) {
-        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, "Endereço de servidor muito longo.");
+        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, _("Endereço de servidor muito longo."));
         return -1;
     }
 
     code = network_initialize() ? CURLE_OK : CURLE_FAILED_INIT;
     if (code != CURLE_OK) {
-        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, "Não foi possível iniciar libcurl.");
+        if (error != NULL && error_size > 0) (void)snprintf(error, error_size, _("Não foi possível iniciar libcurl."));
         return -1;
     }
     curl = curl_easy_init();
@@ -277,12 +278,12 @@ static int authenticate(const char *host, int port, MailSecurity security, const
     code = curl_easy_perform(curl);
     if (code == CURLE_OK) result = 0;
     else if (error != NULL && error_size > 0)
-        (void)snprintf(error, error_size, "%s", curl_error[0] != '\0' ? curl_error : curl_easy_strerror(code));
+        (void)snprintf(error, error_size, _("%s"), curl_error[0] != '\0' ? curl_error : curl_easy_strerror(code));
 
 cleanup:
     if (result != 0 && error != NULL && error_size > 0 && error[0] == '\0') {
-        const char *message = curl != NULL ? curl_easy_strerror(code) : "Não foi possível criar a conexão.";
-        (void)snprintf(error, error_size, "%s", message);
+        const char *message = curl != NULL ? curl_easy_strerror(code) : _("Não foi possível criar a conexão.");
+        (void)snprintf(error, error_size, _("%s"), message);
     }
     if (curl != NULL) curl_easy_cleanup(curl);
     return result;
@@ -425,16 +426,16 @@ int configure_mail_transfer(CURL *curl, const Account *account,
     const char *scheme = account->imap_security == MAIL_SECURITY_IMPLICIT_TLS ? "imaps" : "imap";
     if (valid_host(account->imap_host) == 0 || username == NULL || secret == NULL ||
         secret[0] == '\0' || account->imap_port < 1 || account->imap_port > 65535) {
-        if (error && error_size) (void)snprintf(error, error_size, "Configuração IMAP inválida.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Configuração IMAP inválida."));
         return -1;
     }
     if (mailbox == NULL || mailbox[0] == '\0' || strpbrk(mailbox, "\r\n") != NULL) {
-        if (error && error_size) (void)snprintf(error, error_size, "Pasta IMAP inválida.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Pasta IMAP inválida."));
         return -1;
     }
     char encoded_mailbox[3072];
     if (network_imap_mailbox_encode_utf7(mailbox, encoded_mailbox, sizeof(encoded_mailbox)) != 0) {
-        if (error && error_size) (void)snprintf(error, error_size, "Nome de pasta IMAP inválido.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Nome de pasta IMAP inválido."));
         return -1;
     }
     char *escaped_mailbox = curl_easy_escape(curl, encoded_mailbox, 0);
@@ -443,13 +444,13 @@ int configure_mail_transfer(CURL *curl, const Account *account,
                      account->imap_host, account->imap_port, escaped_mailbox);
     curl_free(escaped_mailbox);
     if (n < 0 || (size_t)n >= url_capacity) {
-        if (error && error_size) (void)snprintf(error, error_size, "Endereço IMAP muito longo.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Endereço IMAP muito longo."));
         return -1;
     }
 #define MAIL_SETOPT(option, value) do { \
     CURLcode option_result = curl_easy_setopt(curl, option, value); \
     if (option_result != CURLE_OK) { \
-        if (error && error_size) (void)snprintf(error, error_size, "%s", curl_easy_strerror(option_result)); \
+        if (error && error_size) (void)snprintf(error, error_size, _("%s"), curl_easy_strerror(option_result)); \
         return -1; \
     } \
 } while (0)

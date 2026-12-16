@@ -35,34 +35,24 @@ static int cli_printf(const char *format, ...)
     __attribute__((format(printf, 1, 2)));
 static int cli_fprintf(FILE *stream, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
-static int cli_printf(const char *format, ...)
-{
-    va_list args;
-    va_start(args, format);
-    int result = vprintf(_(format), args);
-    va_end(args);
-    return result;
-}
-static int cli_fprintf(FILE *stream, const char *format, ...)
-{
-    va_list args;
-    va_start(args, format);
-    int result = vfprintf(stream, _(format), args);
-    va_end(args);
-    return result;
-}
-#define puts(text) puts(_(text))
-#define fputs(text, stream) fputs(_(text), (stream))
+static int cli_puts(const char *text);
+static int cli_fputs(const char *text, FILE *stream);
+static int cli_output_machine_format(int argc, char **argv);
+#define puts(text) cli_puts(_(text))
+#define fputs(text, stream) cli_fputs(_(text), (stream))
 #define printf(...) cli_printf(__VA_ARGS__)
 #define fprintf(...) cli_fprintf(__VA_ARGS__)
 
 #include "version.h"
 #define MAILCLI_BOX_INNER_WIDTH 77
+static unsigned int cli_box_depth;
+static int cli_machine_output;
 
 static int choose_oauth_login(void);
 static void print_imap_auth_error(const Account *account, const char *email, const char *error);
 static void format_localized_date(const char *source, char output[64]);
 static int unicode_ui_enabled(void);
+static int cli_storage_open(sqlite3 **db, const char *path);
 static int print_accounts(sqlite3 *db, int json_output);
 static void print_notice(const char *title, const char *message);
 static void print_error_message(const char *message);
@@ -70,14 +60,15 @@ static void print_text_lines(const char *title, const char *const *lines, size_t
 static void box_open(const char *title);
 static void box_line(const char *text);
 static void box_wrapped_text(const char *text, const char *continuation_prefix);
+static void box_wrapped_text_to(FILE *stream, const char *text, const char *continuation_prefix);
 static void box_close(void);
 static int confirm_cli(const char *prompt);
 static int open_feature_db(sqlite3 **db);
+static int print_json_name_array(char names[][256], size_t count);
 
 
 static void print_help(const char *program)
 {
-    puts("mailcli --json COMMAND ...  |  sent-folder EMAIL show|clear|discover|set MAILBOX");
     if (unicode_ui_enabled()) {
         const char *language = i18n_language();
         puts(strcmp(language, "pt_BR") == 0 ? "╭─────────────────────── MAILCLI — CORREIO NO TERMINAL ───────────────────────╮" :
@@ -107,8 +98,8 @@ static void print_help(const char *program)
             strcmp(language, "es_ES") == 0 ? "│  mailcli folders EMAIL — Lista carpetas remotas.                            │" : "│  mailcli folders EMAIL — List remote folders.                               │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli contacts EMAIL — Lista contatos recentes.                          │" :
             strcmp(language, "es_ES") == 0 ? "│  mailcli contacts EMAIL — Lista contactos recientes.                        │" : "│  mailcli contacts EMAIL — List recent contacts.                             │");
-        puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli inbox EMAIL [options] — Lista e filtra mensagens.                  │" :
-            strcmp(language, "es_ES") == 0 ? "│  mailcli inbox EMAIL [options] — Lista y filtra mensajes.                   │" : "│  mailcli inbox EMAIL [options] — List and filter messages.                  │");
+        puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli inbox EMAIL [opções] — Lista e filtra mensagens.                   │" :
+            strcmp(language, "es_ES") == 0 ? "│  mailcli inbox EMAIL [opciones] — Lista y filtra mensajes.                  │" : "│  mailcli inbox EMAIL [options] — List and filter messages.                  │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli search EMAIL TERM — Pesquisa no servidor IMAP.                     │" :
             strcmp(language, "es_ES") == 0 ? "│  mailcli search EMAIL TERM — Busca en el servidor IMAP.                     │" : "│  mailcli search EMAIL TERM — Search the IMAP server.                        │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli read EMAIL UID — Mostra uma mensagem completa.                     │" :
@@ -167,11 +158,15 @@ static void print_help(const char *program)
             strcmp(language, "es_ES") == 0 ? "│  MAILCLI_UI=plain desactiva los marcos.                                     │" : "│  MAILCLI_UI=plain disables frames.                                          │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  MAILCLI_UI=unicode força molduras Unicode.                                 │" :
             strcmp(language, "es_ES") == 0 ? "│  MAILCLI_UI=unicode fuerza los marcos Unicode.                              │" : "│  MAILCLI_UI=unicode forces Unicode frames.                                  │");
+        puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli --json COMANDO ... — Saída JSON para scripts.                      │" :
+            strcmp(language, "es_ES") == 0 ? "│  mailcli --json COMANDO ... — Salida JSON para scripts.                     │" :
+            "│  mailcli --json COMMAND ... — JSON output for scripts.                      │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  Senhas são ocultas; tokens OAuth ficam no cofre do sistema.                │" :
             strcmp(language, "es_ES") == 0 ? "│  Las contraseñas se ocultan; los tokens OAuth usan el almacén del sistema.  │" : "│  Passwords are hidden; OAuth tokens use the system credential vault.        │");
         puts("╰─────────────────────────────────────────────────────────────────────────────╯");
         return;
     }
+    puts("mailcli --json COMMAND ...  |  sent-folder EMAIL show|clear|discover|set MAILBOX");
     printf(_("MailCLI %s — e-mail no terminal"), MAILCLI_VERSION);
     putchar('\n'); putchar('\n');
     puts(_("COMO COMEÇAR"));
@@ -348,7 +343,7 @@ static int login_command(int argc, char **argv)
     }
     (void)umask(0077);
     db_path = storage_default_path();
-    if (db_path == NULL || storage_open(&db, db_path) != 0) return 1;
+    if (db_path == NULL || cli_storage_open(&db, db_path) != 0) return 1;
     if (storage_account_get(db, argv[2], &account, email, sizeof(email), imap_host, sizeof(imap_host),
                             smtp_host, sizeof(smtp_host), tls_ca_file, sizeof(tls_ca_file), oauth_client_id, sizeof(oauth_client_id)) != 0) {
         fprintf(stderr, "Conta não cadastrada.\n");
@@ -486,7 +481,7 @@ static int account_command(int argc, char **argv)
     }
     (void)umask(0077);
     path = storage_default_path();
-    if (path == NULL || storage_open(&db, path) != 0) return 1;
+    if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
     if (strcmp(argv[1], "accounts") == 0) {
         result = print_accounts(db, argc == 4) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "account-remove") == 0) {
@@ -715,6 +710,7 @@ static void box_open_to(FILE *stream, const char *title)
     fprintf(stream, " %s ", title);
     box_repeat_to(stream, "─", remaining - remaining / 2);
     fputs("╮\n", stream);
+    cli_box_depth++;
 }
 
 static void box_line_to(FILE *stream, const char *text)
@@ -730,13 +726,14 @@ static void box_close_to(FILE *stream)
     fputs("╰", stream);
     box_repeat_to(stream, "─", MAILCLI_BOX_INNER_WIDTH);
     fputs("╯\n", stream);
+    if (cli_box_depth > 0) cli_box_depth--;
 }
 
 static void box_open(const char *title) { box_open_to(stdout, title); }
 static void box_line(const char *text) { box_line_to(stdout, text); }
 static void box_close(void) { box_close_to(stdout); }
 
-static void box_wrapped_text(const char *text, const char *continuation_prefix)
+static void box_wrapped_text_to(FILE *stream, const char *text, const char *continuation_prefix)
 {
     const char *start = text != NULL ? text : "";
     int continuation = 0;
@@ -779,22 +776,183 @@ static void box_wrapped_text(const char *text, const char *continuation_prefix)
         char *fragment = g_strndup(start, (gsize)(end - start));
         if (continuation && continuation_prefix != NULL) {
             char *line = g_strconcat(continuation_prefix, fragment, NULL);
-            box_line(line);
+            box_line_to(stream, line);
             g_free(line);
-        } else box_line(fragment);
+        } else box_line_to(stream, fragment);
         g_free(fragment);
         start = next;
         continuation = 1;
     }
 }
 
+static void box_wrapped_text(const char *text, const char *continuation_prefix)
+{
+    box_wrapped_text_to(stdout, text, continuation_prefix);
+}
+
+static void box_multiline_text(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        box_line("");
+        return;
+    }
+    const char *start = text;
+    for (;;) {
+        const char *end = strchr(start, '\n');
+        size_t length = end != NULL ? (size_t)(end - start) : strlen(start);
+        while (length > 0 && start[length - 1] == '\r') length--;
+        char *line = g_strndup(start, length);
+        if (line != NULL) {
+            if (line[0] == '\0') box_line("");
+            else box_wrapped_text(line, "    ");
+            g_free(line);
+        }
+        if (end == NULL) break;
+        start = end + 1;
+        if (*start == '\0') break;
+    }
+}
+
+static int output_line_has_frame(const char *text, size_t length)
+{
+    static const char *const corners[] = {"╭", "╮", "╰", "╯", "├", "┤", "│"};
+    size_t start = 0;
+    int found_line = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n') end++;
+        size_t first = start;
+        while (first < end && (text[first] == ' ' || text[first] == '\t')) first++;
+        if (first < end) {
+            int framed = 0;
+            for (size_t i = 0; i < sizeof(corners) / sizeof(corners[0]); ++i) {
+                size_t marker_length = strlen(corners[i]);
+                if (first + marker_length <= end &&
+                    memcmp(text + first, corners[i], marker_length) == 0) {
+                    framed = 1;
+                    break;
+                }
+            }
+            if (!framed) return 0;
+            found_line = 1;
+        }
+        start = end < length ? end + 1 : end;
+    }
+    return found_line;
+}
+
+static void cli_emit_text(FILE *stream, const char *text, size_t length)
+{
+    if (text == NULL || length == 0) return;
+    if (!unicode_ui_enabled() || cli_machine_output || cli_box_depth != 0 ||
+        memchr(text, '\n', length) == NULL || output_line_has_frame(text, length)) {
+        (void)fwrite(text, 1, length, stream);
+        return;
+    }
+
+    box_open_to(stream, "MAILCLI");
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && text[end] != '\n') end++;
+        char *line = g_strndup(text + start, end - start);
+        if (line != NULL) {
+            if (line[0] == '\0') box_line_to(stream, "");
+            else box_wrapped_text_to(stream, line, "    ");
+            g_free(line);
+        }
+        start = end < length ? end + 1 : end;
+    }
+    box_close_to(stream);
+}
+
+static int cli_printf(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    va_list measure_args;
+    va_copy(measure_args, args);
+    int needed = vsnprintf(NULL, 0, _(format), measure_args);
+    va_end(measure_args);
+    if (needed < 0) { va_end(args); return needed; }
+    size_t capacity = (size_t)needed + 1;
+    char *text = malloc(capacity);
+    if (text == NULL) { va_end(args); return -1; }
+    int written = vsnprintf(text, capacity, _(format), args);
+    va_end(args);
+    if (written >= 0) cli_emit_text(stdout, text, (size_t)written);
+    free(text);
+    return written;
+}
+
+static int cli_fprintf(FILE *stream, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    va_list measure_args;
+    va_copy(measure_args, args);
+    int needed = vsnprintf(NULL, 0, _(format), measure_args);
+    va_end(measure_args);
+    if (needed < 0) { va_end(args); return needed; }
+    size_t capacity = (size_t)needed + 1;
+    char *text = malloc(capacity);
+    if (text == NULL) { va_end(args); return -1; }
+    int written = vsnprintf(text, capacity, _(format), args);
+    va_end(args);
+    if (written >= 0) cli_emit_text(stream, text, (size_t)written);
+    free(text);
+    return written;
+}
+
+static int cli_puts(const char *text)
+{
+    if (text == NULL) text = "(null)";
+    size_t length = strlen(text);
+    char *line = malloc(length + 2);
+    if (line == NULL) return EOF;
+    memcpy(line, text, length);
+    line[length] = '\n';
+    line[length + 1] = '\0';
+    cli_emit_text(stdout, line, length + 1);
+    free(line);
+    return 0;
+}
+
+static int cli_fputs(const char *text, FILE *stream)
+{
+    if (text == NULL) return EOF;
+    size_t length = strlen(text);
+    if (length == 0) return 0;
+    cli_emit_text(stream, text, length);
+    return 0;
+}
+
+static int cli_output_machine_format(int argc, char **argv)
+{
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--format=csv") == 0 || strcmp(argv[i], "--format=json") == 0)
+            return 1;
+        if (strcmp(argv[i], "--format") == 0 && i + 1 < argc &&
+            (strcmp(argv[i + 1], "csv") == 0 || strcmp(argv[i + 1], "json") == 0))
+            return 1;
+    }
+    return 0;
+}
+
 static void print_error_message(const char *message)
 {
     if (unicode_ui_enabled()) {
         box_open_to(stderr, _("ERRO"));
-        box_wrapped_text(_(message), "    ");
+        box_wrapped_text_to(stderr, _(message), "    ");
         box_close_to(stderr);
     } else fprintf(stderr, "%s\n", _(message));
+}
+
+static int cli_storage_open(sqlite3 **db, const char *path)
+{
+    if (storage_open(db, path) == 0) return 0;
+    print_error_message(storage_last_error());
+    return -1;
 }
 
 static void print_notice(const char *title, const char *message)
@@ -1019,7 +1177,7 @@ static int cli_session_open_local(const char *email, CliSession *session)
     const char *database_path = storage_default_path();
     memset(session, 0, sizeof(*session));
     (void)umask(0077);
-    if (database_path == NULL || storage_open(&session->db, database_path) != 0) return -1;
+    if (database_path == NULL || cli_storage_open(&session->db, database_path) != 0) return -1;
     if (storage_account_get(session->db, email, &session->account,
             session->email, sizeof(session->email), session->imap_host, sizeof(session->imap_host),
             session->smtp_host, sizeof(session->smtp_host), session->ca_file, sizeof(session->ca_file),
@@ -1422,7 +1580,13 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
         fetch_result = mail_mailbox_load_recent(session.db, session.email,
             mailbox, messages, MAILCLI_INBOX_LIMIT, &count, &uidvalidity);
         if (fetch_result == 0 && uidvalidity != 0) {
-            if (output_format == NULL) print_notice("RESULTADOS", _("Cópia local:"));
+            if (output_format == NULL) {
+                char cache_notice[160];
+                (void)snprintf(cache_notice, sizeof(cache_notice),
+                    _("Cópia local: até %d mensagens recentes por pasta; corpos são prévias."),
+                    MAILCLI_INBOX_LIMIT);
+                print_notice(_("RESULTADOS"), cache_notice);
+            }
         }
         else if (fetch_result == 0) {
             fputs("Não há cópia local para esta pasta.\n", stderr);
@@ -1555,7 +1719,7 @@ static int cli_contacts_command(int argc, char **argv)
         strcmp(argv[4], "json") == 0;
     if (argc != 3 && !json_output) { fputs("Uso: mailcli contacts EMAIL [--format json]\n", stderr); return 2; }
     (void)umask(0077);
-    if (path == NULL || storage_open(&db, path) != 0) return 1;
+    if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
     int result = storage_contacts_recent(db, argv[2], contacts, 32, &count);
     if (result == 0) {
         int framed = !json_output && unicode_ui_enabled();
@@ -1631,15 +1795,19 @@ static int cli_read_command(int argc, char **argv)
             (void)snprintf(line, sizeof(line), "Data: %s", date);
             box_line(line);
             box_close();
-            putchar('\n');
+            box_open("CORPO DA MENSAGEM");
+            box_multiline_text(body);
+            box_close();
         } else {
             fputs("De: ", stdout); print_terminal_safe(message->from, strlen(message->from));
             fputs("\nAssunto: ", stdout); print_terminal_safe(message->subject, strlen(message->subject));
             fputs("\nData: ", stdout); print_terminal_safe(message->date, strlen(message->date));
             fputs("\n\n", stdout);
         }
-        if (body_length > 0) print_terminal_safe(body, body_length);
-        if (body_length == 0 || body[body_length - 1] != '\n') putchar('\n');
+        if (!unicode_ui_enabled()) {
+            if (body_length > 0) print_terminal_safe(body, body_length);
+            if (body_length == 0 || body[body_length - 1] != '\n') putchar('\n');
+        }
         result = 0;
     } else print_error_value("Não foi possível ler a mensagem: ", error);
     free(body);
@@ -1963,9 +2131,15 @@ static int cli_sent_folder_command(int argc, char **argv)
     if (strcmp(argv[3], "show") == 0) {
         result = mail_application_sent_mailbox(db, argv[2], mailbox);
         if (result == 0) {
-            print_terminal_safe(mailbox[0] ? mailbox : "provider-managed",
-                strlen(mailbox[0] ? mailbox : "provider-managed"));
-            putchar('\n');
+            if (unicode_ui_enabled()) {
+                box_open("PASTA DE ENVIADOS");
+                box_line(mailbox[0] ? mailbox : "provider-managed");
+                box_close();
+            } else {
+                print_terminal_safe(mailbox[0] ? mailbox : "provider-managed",
+                    strlen(mailbox[0] ? mailbox : "provider-managed"));
+                putchar('\n');
+            }
         }
     } else {
         result = storage_feature_save(db, argv[2], "preferences", "sent-mailbox",
@@ -2432,7 +2606,7 @@ static int cli_draft_command(int argc, char **argv)
     char reply_id[256] = {0}, attachment[512] = {0};
     if (argc < 4) { fputs("Uso: mailcli draft EMAIL show|send|clear|save ...\n", stderr); return 2; }
     (void)umask(0077);
-    if (path == NULL || storage_open(&db, path) != 0) return 1;
+    if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
     int result = 1;
     if (strcmp(argv[3], "clear") == 0 && argc == 4) {
         result = storage_draft_delete(db, argv[2]) == 0 ? 0 : 1;
@@ -2447,8 +2621,7 @@ static int cli_draft_command(int argc, char **argv)
                 (void)snprintf(line, sizeof(line), "Assunto: %s", subject); box_line(line);
                 (void)snprintf(line, sizeof(line), "Anexo: %s", attachment[0] ? attachment : "nenhum"); box_line(line);
                 box_close();
-                box_open("CORPO"); box_close();
-                print_terminal_safe(body, strlen(body)); putchar('\n');
+                box_open("CORPO"); box_multiline_text(body); box_close();
             } else {
                 fputs("Para: ", stdout); print_terminal_safe(recipient, strlen(recipient));
                 fputs("\nAssunto: ", stdout); print_terminal_safe(subject, strlen(subject));
@@ -2506,12 +2679,18 @@ static int cli_filter_command(int argc, char **argv)
         return 2;
     }
     (void)umask(0077);
-    if (path == NULL || storage_open(&db, path) != 0) return 1;
+    if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
     int result = 2;
-    if (strcmp(argv[2], "list") == 0 && argc == 4) {
+    int json_list = argc == 6 && strcmp(argv[2], "list") == 0 &&
+        strcmp(argv[4], "--format") == 0 && strcmp(argv[5], "json") == 0;
+    if (strcmp(argv[2], "list") == 0 && (argc == 4 || json_list)) {
         char names[128][256] = {{0}};
         size_t count = 0;
         if (storage_feature_list(db, argv[3], "filter", names, 128, &count) == 0) {
+            if (json_list) {
+                result = print_json_name_array(names, count) == 0 ? 0 : 1;
+                goto filter_done;
+            }
             int framed = unicode_ui_enabled();
             if (framed) box_open(_("FILTROS SALVOS"));
             if (count == 0) {
@@ -2554,7 +2733,26 @@ static int open_feature_db(sqlite3 **db)
 {
     const char *path = storage_default_path();
     (void)umask(0077);
-    return path != NULL && storage_open(db, path) == 0 ? 0 : -1;
+    return path != NULL && cli_storage_open(db, path) == 0 ? 0 : -1;
+}
+
+static int print_json_name_array(char names[][256], size_t count)
+{
+    struct json_object *array = json_object_new_array_ext((int)count);
+    if (array == NULL) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        struct json_object *name = json_object_new_string(names[i]);
+        if (name == NULL || json_object_array_add(array, name) != 0) {
+            if (name != NULL) json_object_put(name);
+            json_object_put(array);
+            return -1;
+        }
+    }
+    const char *serialized = json_object_to_json_string_ext(array, JSON_C_TO_STRING_PLAIN);
+    int result = serialized != NULL && fputs(serialized, stdout) >= 0 && fputc('\n', stdout) != EOF
+        ? 0 : -1;
+    json_object_put(array);
+    return result;
 }
 
 static int cli_signature_command(int argc, char **argv)
@@ -2592,11 +2790,17 @@ static int cli_template_command(int argc, char **argv)
     sqlite3 *db = NULL;
     if (open_feature_db(&db) != 0) return 1;
     int result = 2;
-    if (strcmp(argv[3], "list") == 0 && argc == 4) {
+    int json_list = argc == 6 && strcmp(argv[3], "list") == 0 &&
+        strcmp(argv[4], "--format") == 0 && strcmp(argv[5], "json") == 0;
+    if (strcmp(argv[3], "list") == 0 && (argc == 4 || json_list)) {
         char names[128][256] = {{0}};
         size_t count = 0;
         result = storage_feature_list(db, argv[2], "template", names, 128, &count);
         if (result == 0) {
+            if (json_list) {
+                result = print_json_name_array(names, count);
+                goto template_done;
+            }
             int framed = unicode_ui_enabled();
             if (framed) box_open(_("MODELOS"));
             for (size_t i = 0; i < count; ++i) {
@@ -2643,7 +2847,7 @@ static int cli_snooze_command(int argc, char **argv)
     sqlite3 *db = NULL;
     if (argc == 4 && strcmp(argv[3], "--list") == 0) {
         (void)umask(0077);
-        if (path == NULL || storage_open(&db, path) != 0) return 1;
+        if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
         char names[MAILCLI_INBOX_LIMIT][256] = {{0}};
         size_t count = 0;
         int result = storage_feature_list(db, argv[2], "snooze", names,
@@ -2676,7 +2880,7 @@ static int cli_snooze_command(int argc, char **argv)
         if (parse_uid(argv[4], &uid) != 0 || (argc > 5 && strcmp(argv[5], "--folder") != 0) || argc > 7) return 2;
         (void)snprintf(name, sizeof(name), "%s:%lu", mailbox, uid);
         (void)umask(0077);
-        if (path == NULL || storage_open(&db, path) != 0) return 1;
+        if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
         int result = storage_feature_delete(db, argv[2], "snooze", name);
         sqlite3_close(db);
         if (result == 0) print_notice(_("SUCESSO"), _("Adiamento removido."));
@@ -2704,7 +2908,7 @@ static int cli_snooze_command(int argc, char **argv)
     (void)snprintf(wake_text, sizeof(wake_text), "%lld", (long long)wake);
     (void)snprintf(uid_text, sizeof(uid_text), "%lu", uid);
     (void)umask(0077);
-    if (path == NULL || storage_open(&db, path) != 0) return 1;
+    if (path == NULL || cli_storage_open(&db, path) != 0) return 1;
     int result = storage_feature_save(db, argv[2], "snooze", name, wake_text, mailbox, uid_text, "");
     sqlite3_close(db);
     if (result == 0) print_notice(_("SUCESSO"), _("Mensagem adiada."));
@@ -2940,6 +3144,8 @@ int cli_run(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--json") == 0)
         return cli_json_run(argc, argv, cli_dispatch);
+    cli_machine_output = cli_output_machine_format(argc, argv);
     int result = cli_dispatch(argc, argv);
+    cli_machine_output = 0;
     return result >= 0 && result <= 3 ? result : 1;
 }

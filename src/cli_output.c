@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "cli_output.h"
+#include "i18n.h"
+#include "version.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +24,7 @@ static void forward_signal(int signum)
 }
 
 static int emit_result(int code, const char *output, const char *diagnostics,
-                       int truncated)
+                       int truncated, const char *command, int typed_array)
 {
     struct json_object *root = json_object_new_object();
     if (root == NULL) {
@@ -43,7 +45,7 @@ static int emit_result(int code, const char *output, const char *diagnostics,
     json_object_object_add(root, "output_truncated", json_object_new_boolean(truncated));
     /* Existing --format json results remain available as typed data. */
     struct json_object *data = NULL;
-    if (!truncated && output[0] == '[') {
+    if (!truncated && typed_array && output[0] == '[') {
         struct json_tokener *tokener = json_tokener_new();
         if (tokener != NULL) {
             data = json_tokener_parse_ex(tokener, valid_output, (int)strlen(valid_output));
@@ -55,6 +57,12 @@ static int emit_result(int code, const char *output, const char *diagnostics,
             }
             json_tokener_free(tokener);
         }
+    }
+    if (code == 0 && command != NULL && strcmp(command, "--version") == 0) {
+        if (data != NULL) json_object_put(data);
+        data = json_object_new_object();
+        if (data != NULL)
+            json_object_object_add(data, "version", json_object_new_string(MAILCLI_VERSION));
     }
     json_object_object_add(root, "data", data);
     puts(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
@@ -72,9 +80,9 @@ int cli_json_run(int argc, char **argv, int (*dispatch)(int, char **))
         if (strcmp(argv[i], "--help") == 0) help = 1;
     }
     if (argc > 2 && strcmp(argv[2], "watch") == 0 && !once && !help)
-        return emit_result(2, "", "JSON watch requires --once; repeat it from your scheduler.", 0);
+        return emit_result(2, "", _("JSON watch requires --once; repeat it from your scheduler."), 0, argv[2], 0);
     if (argc > 2 && strcmp(argv[2], "--tui") == 0)
-        return emit_result(2, "", "JSON is available for CLI commands, not the TUI.", 0);
+        return emit_result(2, "", _("JSON is available for CLI commands, not the TUI."), 0, argv[2], 0);
 
     char *capture[2] = {calloc(CAPTURE_LIMIT + 1, 1), calloc(CAPTURE_LIMIT + 1, 1)};
     char **arguments = calloc((size_t)argc + 2, sizeof(*arguments));
@@ -87,12 +95,18 @@ int cli_json_run(int argc, char **argv, int (*dispatch)(int, char **))
     arguments[0] = argv[0];
     for (int i = 2; i < argc; ++i) arguments[i - 1] = argv[i];
     int child_argc = argc - 1;
-    int has_format = 0;
-    for (int i = 2; i < argc; ++i) if (strcmp(argv[i], "--format") == 0) has_format = 1;
-    if (argc > 2 && !has_format && !help &&
+    int has_format = 0, format_json = 0;
+    for (int i = 2; i < argc; ++i) if (strcmp(argv[i], "--format") == 0) {
+        has_format = 1;
+        format_json = i + 1 < argc && strcmp(argv[i + 1], "json") == 0;
+    }
+    int list_command = argc > 2 && !help &&
         (strcmp(argv[2], "inbox") == 0 || strcmp(argv[2], "search") == 0 ||
          strcmp(argv[2], "accounts") == 0 || strcmp(argv[2], "folders") == 0 ||
-         strcmp(argv[2], "contacts") == 0)) {
+         strcmp(argv[2], "contacts") == 0 ||
+         (strcmp(argv[2], "filter") == 0 && argc >= 5 && strcmp(argv[3], "list") == 0) ||
+         (strcmp(argv[2], "template") == 0 && argc >= 5 && strcmp(argv[4], "list") == 0));
+    if (list_command && !has_format) {
         arguments[child_argc++] = (char *)"--format";
         arguments[child_argc++] = (char *)"json";
     }
@@ -154,7 +168,8 @@ int cli_json_run(int argc, char **argv, int (*dispatch)(int, char **))
     (void)sigaction(SIGTERM, &old_term, NULL);
     int code = waited < 0 ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) :
         WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
-    int result = emit_result(code, capture[0], capture[1], truncated);
+    int result = emit_result(code, capture[0], capture[1], truncated,
+        argc > 2 ? argv[2] : NULL, list_command && (!has_format || format_json));
     free(capture[0]); free(capture[1]); free(arguments);
     return result;
 
@@ -165,5 +180,6 @@ setup_failure:
         free(capture[i]);
     }
     free(arguments);
-    return emit_result(1, "", "Could not initialize JSON output; command was not executed.", 0);
+    return emit_result(1, "", _("Could not initialize JSON output; command was not executed."),
+        0, argc > 2 ? argv[2] : NULL, 0);
 }

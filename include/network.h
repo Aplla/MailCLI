@@ -46,6 +46,8 @@ MailCategory network_classify_message_category(const char *headers, size_t heade
                                                 const char *from, const char *subject,
                                                 int gmail_extensions);
 size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity);
+/* Removes only leaked conditional-comment directives from already decoded text. */
+void network_sanitize_display_text(char *text);
 size_t network_extract_text_body(const char *raw, size_t raw_length,
                                  char *output, size_t capacity);
 int network_decode_mime_filename(const char *content_disposition,

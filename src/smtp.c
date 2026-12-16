@@ -18,6 +18,7 @@
 #include <pthread.h>
 
 #include "network_internal.h"
+#include "i18n.h"
 
 typedef struct { const char *data; size_t length; size_t offset; } UploadBuffer;
 
@@ -90,13 +91,13 @@ static int load_attachment(const char *path, unsigned char **data, size_t *lengt
         file_size > 10L * 1024L * 1024L || fseek(file, 0, SEEK_SET) != 0) {
         if (file) fclose(file);
         if (error && error_size) (void)snprintf(error, error_size,
-            "Não foi possível abrir o anexo ou ele ultrapassa 10 MiB.");
+            _("Não foi possível abrir o anexo ou ele ultrapassa 10 MiB."));
         return -1;
     }
     *data = malloc((size_t)file_size);
     if (*data == NULL || fread(*data, 1, (size_t)file_size, file) != (size_t)file_size) {
         free(*data); *data = NULL; fclose(file);
-        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível ler o arquivo anexado.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Não foi possível ler o arquivo anexado."));
         return -1;
     }
     fclose(file);
@@ -173,7 +174,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
          account->smtp_security != MAIL_SECURITY_STARTTLS) ||
         account->smtp_port < 1 || account->smtp_port > 65535 ||
         strpbrk(subject, "\r\n") != NULL || strlen(subject) > 512 || strlen(body) > 8192) {
-        if (error && error_size) (void)snprintf(error, error_size, "Destinatário, assunto ou configuração SMTP inválidos.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Destinatário, assunto ou configuração SMTP inválidos."));
         return -1;
     }
     if (sent_mailbox != NULL && sent_mailbox[0] &&
@@ -182,7 +183,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
          !valid_host(account->imap_host) || account->imap_port < 1 || account->imap_port > 65535 ||
          (account->imap_security != MAIL_SECURITY_IMPLICIT_TLS &&
           account->imap_security != MAIL_SECURITY_STARTTLS))) {
-        if (error && error_size) (void)snprintf(error, error_size, "Invalid Sent mailbox configuration.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Invalid Sent mailbox configuration."));
         return -1;
     }
     has_attachment = load_attachment(attachment_path, &attachment_data, &attachment_length,
@@ -191,7 +192,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     const char *scheme = account->smtp_security == MAIL_SECURITY_IMPLICIT_TLS ? "smtps" : "smtp";
     int url_length = snprintf(url, sizeof(url), "%s://%s:%d", scheme, account->smtp_host, account->smtp_port);
     if (url_length < 0 || (size_t)url_length >= sizeof(url)) {
-        if (error && error_size) (void)snprintf(error, error_size, "Endereço SMTP muito longo.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Endereço SMTP muito longo."));
         return -1;
     }
     /* Every LF in the plain-text body is expanded to CRLF below.  Reserve
@@ -205,7 +206,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     }
     message = malloc(message_capacity);
     if (message == NULL) {
-        if (error && error_size) (void)snprintf(error, error_size, "Memória insuficiente para montar o e-mail.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Memória insuficiente para montar o e-mail."));
         return -1;
     }
     time_t now = time(NULL);
@@ -278,7 +279,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     recipients = curl_slist_append(NULL, recipient_path);
     if (recipients == NULL) goto cleanup;
     if (!network_initialize()) {
-        if (error && error_size) (void)snprintf(error, error_size, "Não foi possível iniciar libcurl.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Não foi possível iniciar libcurl."));
         goto cleanup;
     }
     curl = curl_easy_init();
@@ -286,7 +287,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
 #define SMTP_SETOPT(option, value) do { \
     CURLcode option_result = curl_easy_setopt(curl, option, value); \
     if (option_result != CURLE_OK) { \
-        if (error && error_size) (void)snprintf(error, error_size, "%s", curl_easy_strerror(option_result)); \
+        if (error && error_size) (void)snprintf(error, error_size, _("%s"), curl_easy_strerror(option_result)); \
         goto smtp_cleanup; \
     } \
 } while (0)
@@ -314,12 +315,12 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     if (account->smtp_security == MAIL_SECURITY_STARTTLS)
         SMTP_SETOPT(CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
     if (configure_curl_cancellation(curl, cancel_requested) != 0) {
-        if (error && error_size) (void)snprintf(error, error_size, "Could not configure SMTP cancellation.");
+        if (error && error_size) (void)snprintf(error, error_size, _("Could not configure SMTP cancellation."));
         goto smtp_cleanup;
     }
     CURLcode code = curl_easy_perform(curl);
     if (code == CURLE_OK) result = 0;
-    else if (error && error_size) (void)snprintf(error, error_size, "%s",
+    else if (error && error_size) (void)snprintf(error, error_size, _("%s"),
         curl_error[0] ? curl_error : curl_easy_strerror(code));
 smtp_cleanup:
 #undef SMTP_SETOPT
@@ -329,11 +330,11 @@ smtp_cleanup:
             message, message_length, cancel_requested) != 0) {
         result = 1;
         if (error && error_size) (void)snprintf(error, error_size,
-            "SMTP accepted the message, but the Sent copy was not confirmed. Do not resend.");
+            _("SMTP accepted the message, but the Sent copy was not confirmed. Do not resend."));
     }
 cleanup:
     if (result != 0 && error && error_size && !error[0])
-        (void)snprintf(error, error_size, "Não foi possível enviar o e-mail.");
+        (void)snprintf(error, error_size, _("Não foi possível enviar o e-mail."));
     if (recipients) curl_slist_free_all(recipients);
     if (message) {
         volatile char *p = message;

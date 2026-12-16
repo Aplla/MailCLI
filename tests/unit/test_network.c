@@ -1,4 +1,5 @@
 #include "network.h"
+#include "i18n.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -62,7 +63,7 @@ void test_network_sync_cancel_before_connect(void)
         "INBOX", NULL, 0, 0, messages, 1, &count, &uidvalidity,
         error, sizeof(error), &cancel_requested) == -1);
     assert(count == 0 && uidvalidity == 0);
-    assert(strstr(error, "cancelada") != NULL);
+    assert(strcmp(error, _("Sincronização cancelada.")) == 0);
 }
 
 void test_network_smtp_cancel_before_connect(void)
@@ -221,25 +222,25 @@ void test_network_input_validation(void)
                        MAIL_SECURITY_IMPLICIT_TLS, MAIL_SECURITY_IMPLICIT_TLS, "", ""};
     char error[128];
     assert(network_imap_authenticate(&account, account.email, "test-secret", 0, error, sizeof(error)) != 0);
-    assert(strstr(error, "inválida") != NULL);
+    assert(strcmp(error, _("Configuração de servidor inválida.")) == 0);
     assert(network_smtp_send(&account, account.email, "test-secret", 0,
         "destino@example.net\r\nBcc: attacker@example.net", "Assunto", "corpo",
         error, sizeof(error)) != 0);
-    assert(strstr(error, "inválidos") != NULL);
+    assert(strcmp(error, _("Destinatário, assunto ou configuração SMTP inválidos.")) == 0);
     assert(network_smtp_send(&account, account.email, "test-secret", 0,
         "destino@example.net", "Assunto\r\nBcc: attacker@example.net", "corpo",
         error, sizeof(error)) != 0);
-    assert(strstr(error, "inválidos") != NULL);
+    assert(strcmp(error, _("Destinatário, assunto ou configuração SMTP inválidos.")) == 0);
     assert(network_smtp_send_full(&account, account.email, "test-secret", 0,
         "destino@example.net", "Assunto", "corpo", NULL,
         "/tmp/mailcli-arquivo-inexistente", error, sizeof(error)) != 0);
-    assert(strstr(error, "anexo") != NULL);
+    assert(strcmp(error, _("Não foi possível abrir o anexo ou ele ultrapassa 10 MiB.")) == 0);
     char filenames[2][256] = {{0}};
     size_t downloaded = 0;
     assert(network_imap_download_attachments(&account, account.email, "test-secret", 0,
         "INBOX", 1, "/tmp/mailcli-pasta-inexistente", filenames, 2,
         &downloaded, error, sizeof(error)) != 0);
-    assert(strstr(error, "Pasta de destino inválida") != NULL);
+    assert(strcmp(error, _("Pasta de destino inválida.")) == 0);
 }
 
 void test_network_fetch_cache_validation(void)
@@ -264,7 +265,7 @@ void test_network_remote_search_validation(void)
         "INBOX", "termo\r\nUID STORE 1 +FLAGS (\\Deleted)", result, 1,
         &count, error, sizeof(error)) != 0);
     assert(count == 0);
-    assert(strstr(error, "inválido") != NULL);
+    assert(strcmp(error, _("Termo de busca remoto inválido.")) == 0);
 }
 
 void test_network_message_categories(void)
@@ -303,10 +304,45 @@ void test_network_html_to_text(void)
     char output[256];
     (void)network_html_to_text(html, sizeof(html) - 1, output, sizeof(output));
     assert(strcmp(output, "Ol\xc3\xa1 mundo & amigos\nPedido #42") == 0);
+    const char formatting_html[] =
+        "<p>Antes&zwnj;&zwj;&#8203;depois &bull; fim&hellip;</p>";
+    (void)network_html_to_text(formatting_html, sizeof(formatting_html) - 1,
+        output, sizeof(output));
+    assert(strcmp(output, "Antes\xe2\x80\x8d" "depois \xe2\x80\xa2 fim\xe2\x80\xa6") == 0);
+    const char literal_formatting_html[] = "<p>Antes\xe2\x80\x8b depois</p>";
+    (void)network_html_to_text(literal_formatting_html, sizeof(literal_formatting_html) - 1,
+        output, sizeof(output));
+    assert(strcmp(output, "Antes depois") == 0);
+    const char conditional_html[] =
+        "<html><body><p>Antes</p><!--[if mso]><p>Oculto</p><![endif]-->"
+        "<!--[if !mso]><!--><p>Visível</p><!--<![endif]-->"
+        "<p>Depois &eacute;</p></body></html>";
+    (void)network_html_to_text(conditional_html, sizeof(conditional_html) - 1,
+        output, sizeof(output));
+    assert(strcmp(output, "Antes\nVisível\nDepois é") == 0);
+    const char escaped_comment[] =
+        "<p>Primeiro</p><p>&lt;!--[if false]--&gt;</p><p>Último</p>";
+    (void)network_html_to_text(escaped_comment, sizeof(escaped_comment) - 1,
+        output, sizeof(output));
+    assert(strcmp(output, "Primeiro\nÚltimo") == 0);
+    const char structured_html[] =
+        "<table><tr><td>Produto</td><td>Valor</td></tr><tr><td>Livro</td><td>10</td></tr></table>"
+        "<ul><li>Primeiro</li><li>Segundo</li></ul><pre>Linha 1\nLinha 2</pre>";
+    (void)network_html_to_text(structured_html, sizeof(structured_html) - 1,
+        output, sizeof(output));
+    assert(strcmp(output, "Produto Valor\nLivro 10\n• Primeiro\n• Segundo\nLinha 1\nLinha 2") == 0);
 }
 
 void test_network_mime_text_decode(void)
 {
+    const char plain_conditional[] =
+        "From: aviso@example.org\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"
+        "Antes\r\n<!--[if false]><!-->\r\nTexto <div>literal</div>\r\n"
+        "<!--<![endif]-->\r\n<!--[if !mso]>Visível<![endif]-->\r\nDepois\r\n";
+    char plain_output[512];
+    (void)network_extract_text_body(plain_conditional, sizeof(plain_conditional) - 1,
+        plain_output, sizeof(plain_output));
+    assert(strcmp(plain_output, "Antes\nTexto <div>literal</div>\nVisível\nDepois\n") == 0);
     const char message[] =
         "From: aviso@example.org\r\n"
         "MIME-Version: 1.0\r\n"

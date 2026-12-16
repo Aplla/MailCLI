@@ -46,8 +46,10 @@ typedef struct {
 } Account;
 
 int storage_open(sqlite3 **db, const char *path);
+const char *storage_last_error(void);
 #ifdef MAILCLI_TESTING
 void storage_test_apply_key(sqlite3 *db);
+void storage_test_cache_flow(const char *passphrase, int stop_migration);
 #endif
 int storage_account_add(sqlite3 *db, const Account *account);
 int storage_account_remove(sqlite3 *db, const char *email);

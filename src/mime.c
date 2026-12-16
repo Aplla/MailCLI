@@ -2,6 +2,8 @@
 
 #include <curl/curl.h>
 #include <glib.h>
+#include <libxml/HTMLparser.h>
+#include <libxml/tree.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -274,6 +276,89 @@ static size_t decode_transfer(const char *encoding, const char *input, size_t le
     return SIZE_MAX;
 }
 
+/* Some mail generators put Outlook conditional comments in text/plain or
+ * entity-escaped HTML text. Remove only those directives, leaving prose and
+ * ordinary literal tags alone. */
+static size_t conditional_markup_length(const char *text, size_t length, size_t offset)
+{
+    if (offset + 2 >= length || text[offset] != '<' || text[offset + 1] != '!') return 0;
+    const char *start = text + offset;
+    if (offset + 5 <= length && memcmp(start, "<!-->", 5) == 0) return 5;
+    if (offset + 4 <= length && memcmp(start, "<!--", 4) == 0) {
+        const char *content = start + 4;
+        while ((size_t)(content - start) < 128 && content < text + length &&
+               (*content == ' ' || *content == '\t')) content++;
+        int opening = (size_t)(text + length - content) >= 3 &&
+            g_ascii_strncasecmp(content, "[if", 3) == 0;
+        int closing = (size_t)(text + length - content) >= 6 &&
+            g_ascii_strncasecmp(content, "[endif", 6) == 0;
+        if (!opening && !closing && (size_t)(text + length - content) >= 5 &&
+            memcmp(content, "<![", 3) == 0) {
+            content += 2;
+            size_t remaining = (size_t)(text + length - content);
+            opening = remaining >= 3 && g_ascii_strncasecmp(content, "[if", 3) == 0;
+            closing = remaining >= 6 && g_ascii_strncasecmp(content, "[endif", 6) == 0;
+        }
+        if (opening || closing) {
+            const char *end = memchr(content, ']',
+                (size_t)(text + length - content) < 128 ?
+                    (size_t)(text + length - content) : 128);
+            if (end == NULL) return 0;
+            end++;
+            if (end < text + length && *end == '>') end++;
+            if (end + 3 <= text + length && memcmp(end, "-->", 3) == 0) end += 3;
+            else if (end + 5 <= text + length && memcmp(end, "<!-->", 5) == 0) end += 5;
+            return (size_t)(end - start);
+        }
+        return 0;
+    }
+    if (offset + 4 <= length && memcmp(start, "<![", 3) == 0 &&
+        ((offset + 5 <= length && g_ascii_strncasecmp(start + 3, "if", 2) == 0) ||
+         (offset + 8 <= length && g_ascii_strncasecmp(start + 3, "endif", 5) == 0))) {
+        size_t end = offset + 3;
+        while (end < length && end - offset <= 128 && text[end] != '>' && text[end] != '\n') end++;
+        if (end < length && text[end] == '>') return end - offset + 1;
+    }
+    return 0;
+}
+
+static size_t strip_conditional_markup(char *text)
+{
+    size_t length = strlen(text), read_at = 0, written = 0;
+    while (read_at < length) {
+        size_t line_start = written;
+        int removed = 0;
+        while (read_at < length && text[read_at] != '\n') {
+            size_t marker = conditional_markup_length(text, length, read_at);
+            if (marker > 0) {
+                read_at += marker;
+                removed = 1;
+            } else text[written++] = text[read_at++];
+        }
+        if (removed) {
+            size_t trimmed = written;
+            while (trimmed > line_start &&
+                   (text[trimmed - 1] == ' ' || text[trimmed - 1] == '\t')) trimmed--;
+            int only_space = 1;
+            for (size_t i = line_start; i < trimmed; ++i)
+                if (text[i] != ' ' && text[i] != '\t') { only_space = 0; break; }
+            if (only_space) written = line_start;
+            else written = trimmed;
+        }
+        if (read_at < length && text[read_at] == '\n') {
+            read_at++;
+            if (written > line_start || !removed) text[written++] = '\n';
+        }
+    }
+    text[written] = '\0';
+    return written;
+}
+
+void network_sanitize_display_text(char *text)
+{
+    if (text != NULL) (void)strip_conditional_markup(text);
+}
+
 static size_t html_append_codepoint(char *output, size_t capacity, size_t used, unsigned long value)
 {
     char encoded[6];
@@ -306,7 +391,16 @@ static int html_entity_value(const char *entity, size_t length, unsigned long *v
         {"nbsp", ' '}, {"#39", '\''}, {"copy", 0xa9}, {"reg", 0xae},
         {"ndash", 0x2013}, {"mdash", 0x2014}, {"hellip", 0x2026},
         {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201c},
-        {"rdquo", 0x201d}, {"euro", 0x20ac}
+        {"rdquo", 0x201d}, {"euro", 0x20ac}, {"zwnj", 0x200c},
+        {"zwj", 0x200d}, {"lrm", 0x200e}, {"rlm", 0x200f},
+        {"shy", 0x00ad}, {"ensp", 0x2002}, {"emsp", 0x2003},
+        {"thinsp", 0x2009}, {"bull", 0x2022}, {"middot", 0x00b7},
+        {"trade", 0x2122}, {"times", 0x00d7}, {"divide", 0x00f7},
+        {"plusmn", 0x00b1}, {"cent", 0x00a2}, {"pound", 0x00a3},
+        {"yen", 0x00a5}, {"sect", 0x00a7}, {"para", 0x00b6},
+        {"laquo", 0x00ab}, {"raquo", 0x00bb}, {"deg", 0x00b0},
+        {"sup1", 0x00b9}, {"sup2", 0x00b2}, {"sup3", 0x00b3},
+        {"frac12", 0x00bd}, {"frac14", 0x00bc}, {"frac34", 0x00be}
     };
     if (length > 1 && entity[0] == '#') {
         char number[16];
@@ -334,7 +428,7 @@ static int html_entity_value(const char *entity, size_t length, unsigned long *v
     return 0;
 }
 
-size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity)
+static size_t html_to_text_fallback(const char *html, size_t length, char *output, size_t capacity)
 {
     size_t used = 0;
     int pending_space = 0;
@@ -395,6 +489,10 @@ size_t network_html_to_text(const char *html, size_t length, char *output, size_
                 unsigned long value;
                 if (html_entity_value(html + i + 1, end - i - 1, &value)) {
                     if (value <= 0x20UL) pending_space = 1;
+                    else if (value <= 0x10ffffUL &&
+                             g_unichar_type((gunichar)value) == G_UNICODE_FORMAT && value != 0x200dUL) {
+                        /* Drop invisible formatting controls that pollute plain-text mail bodies. */
+                    }
                     else {
                         if (pending_space && used > 0 && output[used - 1] != '\n' &&
                             output[used - 1] != ' ' && used + 1 < capacity) output[used++] = ' ';
@@ -404,6 +502,14 @@ size_t network_html_to_text(const char *html, size_t length, char *output, size_
                     i = end + 1;
                     continue;
                 }
+            }
+        }
+        if ((unsigned char)html[i] >= 0x80U) {
+            gunichar character = g_utf8_get_char_validated(html + i, (gssize)(length - i));
+            if (character != (gunichar)-1 && character != (gunichar)-2 &&
+                g_unichar_type(character) == G_UNICODE_FORMAT && character != 0x200dU) {
+                i = (size_t)(g_utf8_next_char(html + i) - html);
+                continue;
             }
         }
         unsigned char ch = (unsigned char)html[i++];
@@ -420,6 +526,125 @@ size_t network_html_to_text(const char *html, size_t length, char *output, size_
     while (used > 0 && (output[used - 1] == ' ' || output[used - 1] == '\n')) used--;
     output[used] = '\0';
     return used;
+}
+
+typedef struct {
+    char *output;
+    size_t capacity;
+    size_t used;
+    int pending_space;
+    unsigned pre_depth;
+} HtmlTextOutput;
+
+static void html_text_newline(HtmlTextOutput *text)
+{
+    while (text->used > 0 && text->output[text->used - 1] == ' ') text->used--;
+    if (text->used > 0 && text->output[text->used - 1] != '\n' &&
+        text->used + 1 < text->capacity) text->output[text->used++] = '\n';
+    text->pending_space = 0;
+}
+
+static void html_text_append(HtmlTextOutput *text, const xmlChar *content)
+{
+    if (content == NULL) return;
+    const char *bytes = (const char *)content;
+    size_t length = strlen(bytes);
+    for (size_t i = 0; i < length && text->used + 1 < text->capacity;) {
+        gunichar character = g_utf8_get_char_validated(bytes + i, (gssize)(length - i));
+        size_t width = character == (gunichar)-1 || character == (gunichar)-2
+            ? 1 : (size_t)(g_utf8_next_char(bytes + i) - (bytes + i));
+        if (character == (gunichar)-1 || character == (gunichar)-2) {
+            character = '?';
+        }
+        if (g_unichar_isspace(character)) {
+            if (text->pre_depth > 0 && (character == '\n' || character == '\r'))
+                html_text_newline(text);
+            else text->pending_space = 1;
+        } else if (character >= 0x20 && character != 0x7f &&
+                   (g_unichar_type(character) != G_UNICODE_FORMAT || character == 0x200d)) {
+            if (text->pending_space && text->used > 0 && text->output[text->used - 1] != '\n' &&
+                text->used + 1 < text->capacity) text->output[text->used++] = ' ';
+            text->pending_space = 0;
+            if (text->used + width >= text->capacity) break;
+            if (character == '?' && (unsigned char)bytes[i] >= 0x80U)
+                text->output[text->used++] = '?';
+            else {
+                memcpy(text->output + text->used, bytes + i, width);
+                text->used += width;
+            }
+        }
+        i += width;
+    }
+    text->output[text->used] = '\0';
+}
+
+static int html_block_element(const xmlChar *name)
+{
+    static const char *const blocks[] = {
+        "p", "div", "li", "tr", "pre", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"
+    };
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); ++i)
+        if (xmlStrcasecmp(name, BAD_CAST blocks[i]) == 0) return 1;
+    return 0;
+}
+
+static void html_render_nodes(xmlNode *node, HtmlTextOutput *text, unsigned depth)
+{
+    if (depth > 128) return;
+    for (; node != NULL; node = node->next) {
+        if (node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) {
+            html_text_append(text, node->content);
+            continue;
+        }
+        if (node->type != XML_ELEMENT_NODE) continue;
+        const xmlChar *name = node->name;
+        if (xmlStrcasecmp(name, BAD_CAST "head") == 0 ||
+            xmlStrcasecmp(name, BAD_CAST "style") == 0 ||
+            xmlStrcasecmp(name, BAD_CAST "script") == 0 ||
+            xmlStrcasecmp(name, BAD_CAST "template") == 0 ||
+            xmlStrcasecmp(name, BAD_CAST "svg") == 0) continue;
+        if (xmlStrcasecmp(name, BAD_CAST "br") == 0) {
+            html_text_newline(text);
+            continue;
+        }
+        if (xmlStrcasecmp(name, BAD_CAST "li") == 0) {
+            html_text_newline(text);
+            html_text_append(text, BAD_CAST "• ");
+        }
+        int preformatted = xmlStrcasecmp(name, BAD_CAST "pre") == 0;
+        if (preformatted) {
+            html_text_newline(text);
+            text->pre_depth++;
+        }
+        if (node->children != NULL) html_render_nodes(node->children, text, depth + 1);
+        if (preformatted) text->pre_depth--;
+        if (html_block_element(name)) html_text_newline(text);
+        else if (xmlStrcasecmp(name, BAD_CAST "td") == 0) text->pending_space = 1;
+    }
+}
+
+size_t network_html_to_text(const char *html, size_t length, char *output, size_t capacity)
+{
+    if (output == NULL || capacity == 0) return 0;
+    output[0] = '\0';
+    if (html == NULL || length > INT_MAX) return 0;
+    if (!g_utf8_validate(html, (gssize)length, NULL)) {
+        (void)html_to_text_fallback(html, length, output, capacity);
+        return strip_conditional_markup(output);
+    }
+    htmlDocPtr document = htmlReadMemory(html, (int)length, NULL, "UTF-8",
+        HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING | HTML_PARSE_NONET | HTML_PARSE_NODEFDTD);
+    if (document == NULL) {
+        (void)html_to_text_fallback(html, length, output, capacity);
+        return strip_conditional_markup(output);
+    }
+    HtmlTextOutput text = {.output = output, .capacity = capacity};
+    html_render_nodes(xmlDocGetRootElement(document), &text, 0);
+    xmlFreeDoc(document);
+    while (text.used > 0 && (output[text.used - 1] == ' ' || output[text.used - 1] == '\n'))
+        text.used--;
+    output[text.used] = '\0';
+    return strip_conditional_markup(output);
 }
 
 static const char *find_mime_bytes(const char *data, size_t data_length,
@@ -571,6 +796,7 @@ static int extract_mime_part(const char *headers, size_t header_length,
             }
             output[used] = '\0';
         }
+        (void)strip_conditional_markup(output);
         if (utf8 != NULL) g_free(utf8);
         free(decoded);
         return 1;

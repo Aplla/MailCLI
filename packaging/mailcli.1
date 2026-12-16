@@ -7,7 +7,7 @@ mailcli \- IMAP/SMTP email client with CLI and TUI
 .br
 .B mailcli --tui
 .SH DESCRIPTION
-MailCLI reads and sends email using TLS, stores a bounded SQLite cache,
+MailCLI reads and sends email using TLS, stores a bounded SQLCipher cache,
 and uses Secret Service for persistent credentials.
 Run mailcli COMMAND --help for command arguments.
 .SH SCRIPTING
@@ -28,10 +28,16 @@ do not resend. Interrupted JSON commands use 128 plus the signal number.
 Cache indicators are H (empty or unavailable body), P (preview), and !
 (preview reached its size limit). Previews are not guaranteed complete.
 Each mailbox retains at most 300 messages with up to 4095 body bytes each.
-The database, drafts and other local records are not encrypted at rest.
+The database, drafts, FTS index, WAL and journals are encrypted at rest with
+SQLCipher. A master passphrase unlocks the random database key stored in a
+private mailcli.sqlite3.key file. Both files are required to restore a cache.
+Exported EML files and attachments are outside this encryption boundary.
 .SH FILES
 .I $XDG_DATA_HOME/mailcli/mailcli.sqlite3
 or ~/.local/share/mailcli/mailcli.sqlite3.
+.br
+.I $XDG_DATA_HOME/mailcli/mailcli.sqlite3.key
+or ~/.local/share/mailcli/mailcli.sqlite3.key.
 .br
 .I $XDG_CONFIG_HOME/mailcli/
 or ~/.config/mailcli/.

@@ -16,7 +16,7 @@
 
 static void backup_error(MailBackupResult *report, const char *message)
 {
-    (void)snprintf(report->error, sizeof(report->error), "%s", message);
+    (void)snprintf(report->error, sizeof(report->error), "%s", _(message));
 }
 
 #define MAILCLI_BACKUP_V1_MAGIC "MCLIBK01"

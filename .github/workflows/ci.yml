@@ -9,11 +9,12 @@ permissions:
 
 jobs:
   build-and-test:
-    name: ${{ matrix.compiler }} build and unit tests
-    runs-on: ubuntu-latest
+    name: ${{ matrix.compiler }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
         compiler: [gcc, clang]
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +23,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
-            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            libncursesw5-dev libsecret-1-dev libsqlcipher-dev libssl-dev libxml2-dev \
             pkg-config
       - name: Install Clang
         if: matrix.compiler == 'clang'
@@ -43,7 +44,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
-            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            libncursesw5-dev libsecret-1-dev libsqlcipher-dev libssl-dev libxml2-dev \
             pkg-config
       - name: Build and run IMAP/SMTP test servers
         run: make integration-test ALLOW_PROTOCOL_SKIP=0
@@ -58,7 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
-            libncursesw5-dev libsecret-1-dev libsqlite3-dev libssl-dev \
+            libncursesw5-dev libsecret-1-dev libsqlcipher-dev libssl-dev libxml2-dev \
             pkg-config
       - name: Run sanitizer suite
         run: make asan-ubsan-test

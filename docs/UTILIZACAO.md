@@ -2,7 +2,7 @@
 
 ## Compilar e iniciar
 
-Dependências: compilador C17, GNU Make, pkg-config, ncursesw, SQLCipher, libcurl, json-c, OpenSSL e libsecret.
+Dependências: compilador C17, GNU Make, pkg-config, ncursesw, SQLCipher, libcurl, json-c, OpenSSL, libsecret e libxml2. Um provedor Secret Service, como gnome-keyring, é necessário para migrar chaves antigas e reutilizar credenciais OAuth.
 
 ```sh
 make
@@ -15,6 +15,19 @@ make
 ## Uso pela linha de comando
 
 `mailcli --help` mostra os comandos e `mailcli COMANDO --help` mostra as opções de cada operação. O CLI reutiliza as contas e credenciais protegidas que já foram configuradas para a TUI; na primeira utilização, solicita a senha ou conclui o OAuth no terminal/navegador.
+
+Na primeira abertura, crie uma senha mestra de pelo menos 12 caracteres. O
+MailCLI pede essa senha ao executar um comando que abre o cache, inclusive a
+TUI, e a mantém apenas em memória durante a execução. A chave aleatória do
+SQLCipher fica protegida por AES-256-GCM em `mailcli.sqlite3.key`, com
+PBKDF2-HMAC-SHA256 e salt aleatório. Preserve o banco **e** o arquivo `.key`
+em backups. O arquivo não permite recuperar a senha mestra perdida.
+
+Se você já usa um cache cifrado por uma versão anterior, a primeira abertura
+precisa acessar a chave antiga no Secret Service. Ative o serviço
+`org.freedesktop.secrets` e desbloqueie o cofre uma vez para concluir a
+migração; depois o cache usa a senha mestra do MailCLI. A mensagem “The name is
+not activatable” indica ausência desse serviço na sessão D-Bus.
 
 Em terminais UTF-8, as listas, detalhes e confirmações dos comandos usam molduras Unicode, como em `mailcli accounts`. `MAILCLI_UI=plain` seleciona a saída simples; `MAILCLI_UI=unicode` força as molduras.
 
@@ -46,6 +59,10 @@ O corpo pode vir de `--body-file -` para ser lido da entrada padrão. `--local-s
 `mailcli inbox EMAIL --offline` abre somente o banco local: não solicita credenciais, inicia OAuth nem conecta ao IMAP. Exibe até 300 mensagens recentes por pasta, com corpos em cache limitados a 4 KiB; o cache não é um arquivo completo de e-mails. Use `--local-search TERMO` para filtrar o conteúdo já carregado. Sem cache para a pasta, o comando informa o problema e termina com código 1. `search` é sempre remoto e rejeita `--offline`.
 
 Na TUI, escolha uma conta e pressione `O` para abrir usando apenas o cache, sem autenticação nem sincronização de rede. A tela identifica o modo offline e permite ler e filtrar mensagens e escolher pastas que já tenham cópia local; ações que exigem o servidor, como atualizar, buscar remotamente, alterar mensagens e enviar, ficam indisponíveis. Corpos não presentes no cache não são baixados.
+
+Na leitura de mensagens, arraste o mouse para selecionar texto com o recurso de cópia do próprio terminal. A rolagem do corpo usa `↑`/`↓` ou `PgUp`/`PgDn`; o mouse fica disponível para seleção nessa tela.
+
+Na composição da TUI, preencha destinatário, assunto e anexo e edite o corpo como um bloco de notas. `Enter` insere uma nova linha; setas, `Home`, `End`, `Backspace` e `Delete` permitem editar o texto. `Shift+Enter` envia, `F2` agenda e `Esc` salva o rascunho e volta. `F4` também envia em terminais que não distinguem `Shift+Enter` de `Enter`. O corpo aceita até 8 KiB e é salvo automaticamente durante pausas na digitação. O envio só ocorre após o atalho de envio; uma linha vazia continua sendo parte do texto.
 
 ## Recursos do MailCLI 2.0.0
 
@@ -93,7 +110,7 @@ Yahoo/AOL exige aprovação de acesso do desenvolvedor; Zoho requer Self-Client 
 
 ## Segurança e limites desta etapa
 
-O banco e o cache local ficam em `$XDG_DATA_HOME/mailcli/mailcli.sqlite3` ou `~/.local/share/mailcli/mailcli.sqlite3`, criptografados por SQLCipher e com permissões privadas. Senhas, segredos OAuth, tokens de renovação e a chave aleatória do banco ficam no cofre do sistema, fora do banco; se o cofre não estiver disponível, a abertura falha sem gravar em claro. A perda da chave impede recuperar o cache; veja [segurança e retenção](CACHE_SECURITY.md). Cada pasta mantém localmente até 300 mensagens recentes, com o corpo em cache limitado a 4 KiB por mensagem. No Gmail, o mailcli consulta cada uma das seis categorias e baixa até 50 mensagens por categoria; nos demais provedores, classifica até 300 mensagens recentes e exibe no máximo 50 de cada categoria. A busca local examina o conteúdo baixado; a busca remota por `G` consulta o texto da pasta atual e traz até 300 cabeçalhos. Ao abrir um corpo que atingiu o limite do cache, o MailCLI o busca novamente e permite rolar até o limite de transferência de 2 MiB da resposta IMAP. A transferência de anexos recebidos e enviados limita cada arquivo a 10 MiB.
+O banco e o cache local ficam em `$XDG_DATA_HOME/mailcli/mailcli.sqlite3` ou `~/.local/share/mailcli/mailcli.sqlite3`, criptografados por SQLCipher e com permissões privadas. A chave aleatória do banco fica protegida pela senha mestra no arquivo `.key` ao lado do banco; senhas e tokens OAuth continuam no cofre do sistema. Sem a senha mestra, o cache não é aberto em texto puro. A perda da senha ou do arquivo `.key` impede recuperar o cache; veja [segurança e retenção](CACHE_SECURITY.md). Cada pasta mantém localmente até 300 mensagens recentes, com o corpo em cache limitado a 4 KiB por mensagem. No Gmail, o mailcli consulta cada uma das seis categorias e baixa até 50 mensagens por categoria; nos demais provedores, classifica até 300 mensagens recentes e exibe no máximo 50 de cada categoria. A busca local examina o conteúdo baixado; a busca remota por `G` consulta o texto da pasta atual e traz até 300 cabeçalhos. Ao abrir um corpo que atingiu o limite do cache, o MailCLI o busca novamente e permite rolar até o limite de transferência de 2 MiB da resposta IMAP. A transferência de anexos recebidos e enviados limita cada arquivo a 10 MiB.
 
 `make test` roda testes locais de armazenamento, migração, provedores e validação de parâmetros; não acessa contas reais.
 

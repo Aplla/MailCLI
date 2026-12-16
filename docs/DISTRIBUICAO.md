@@ -4,14 +4,16 @@
 
 Requisitos de compilação: Linux, GCC ou Clang com C17, GNU Make, pkg-config e
 headers/bibliotecas ncursesw, SQLCipher, libcurl com IMAP/SMTP e TLS, GLib, json-c,
-OpenSSL e libsecret. Python 3 é necessário apenas para empacotamento e seus testes.
-Um Secret Service acessível é necessário para persistir credenciais.
+OpenSSL, libsecret e libxml2. Python 3 é necessário apenas para empacotamento e seus testes.
+Um provedor Secret Service, como gnome-keyring, é recomendado para migrar a
+chave de caches cifrados antigos e reutilizar credenciais OAuth. Caches novos
+usam uma senha mestra do MailCLI para proteger o arquivo de chave local.
 
 O README contém os pacotes Debian/Ubuntu. Em outras distribuições, instale os
 pacotes de desenvolvimento equivalentes e confira:
 
 ```sh
-pkg-config --modversion ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 openssl
+pkg-config --modversion ncursesw sqlcipher libcurl glib-2.0 json-c libsecret-1 libxml-2.0 openssl
 make
 make test
 make integration-test
@@ -66,9 +68,10 @@ alteração, mas não autentica o editor; não equivale a assinatura de release.
 ## Fluxo de release
 
 A versão única do código fica em `include/version.h`. Atualize também changelog,
-READMEs e notas da versão. A CI existente testa GCC/Clang e sanitizers. O workflow
+READMEs e notas da versão. A CI testa GCC/Clang em Ubuntu 22.04 e 24.04, além de sanitizers. O workflow
 de artefatos roda manualmente ou com tags `v*`, confere a tag contra o header,
-compila, testa protocolos locais e prepara tarballs/checksums como artifacts do
+compila, testa protocolos locais, confere checksums e a versão/conteúdo do `.deb`,
+e prepara tarballs/checksums como artifacts do
 GitHub Actions. Ele não publica uma GitHub Release automaticamente.
 
 Antes de publicar, revise as notas, execute os checks, baixe/verifique os

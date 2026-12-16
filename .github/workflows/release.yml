@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config dpkg-dev python3 \
             libcurl4-openssl-dev libglib2.0-dev libjson-c-dev \
-            libncurses-dev libsecret-1-dev libsqlcipher-dev libssl-dev
+            libncurses-dev libsecret-1-dev libsqlcipher-dev libssl-dev libxml2-dev
       - name: Build and validate
         run: |
           make test
@@ -37,6 +37,18 @@ jobs:
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           make dist package package-deb
+      - name: Verify checksums and Debian payload
+        run: |
+          cd build/dist
+          for manifest in *.sha256; do sha256sum -c "$manifest"; done
+          package=$(find . -maxdepth 1 -name 'mailcli_*.deb' -print -quit)
+          test -n "$package"
+          test "$(dpkg-deb -f "$package" Version)" = "$(sed -n 's/^#define MAILCLI_VERSION "\([0-9.]*\)"/\1/p' ../../include/version.h)"
+          staging=$(mktemp -d)
+          trap 'rm -rf "$staging"' EXIT
+          dpkg-deb -x "$package" "$staging"
+          test -x "$staging/usr/bin/mailcli"
+          "$staging/usr/bin/mailcli" --version
       - uses: actions/upload-artifact@v4
         with:
           name: mailcli-ubuntu-24.04-x86_64

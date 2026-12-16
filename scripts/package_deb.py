@@ -42,7 +42,8 @@ def main():
                    "Depends: libc6, libcurl4 | libcurl4t64, "
                    "libglib2.0-0 | libglib2.0-0t64, libncursesw6, "
                    "libsqlcipher0 | libsqlcipher1, libjson-c5, "
-                   "libssl3 | libssl3t64, libsecret-1-0\n"
+                   "libssl3 | libssl3t64, libsecret-1-0, libxml2\n"
+                   "Suggests: gnome-keyring\n"
                    "Maintainer: MailCLI contributors\n"
                    "Description: terminal email client for Linux\n"
                    " MailCLI provides command-line and ncurses email interfaces.\n")

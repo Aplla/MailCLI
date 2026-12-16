@@ -1,4 +1,5 @@
 #include "application.h"
+#include "i18n.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +26,7 @@ int mail_application_sent_mailbox(sqlite3 *db, const char *email, char mailbox[2
 static void set_error(char *error, size_t error_size, const char *message)
 {
     if (error != NULL && error_size > 0)
-        (void)snprintf(error, error_size, "%s", message);
+        (void)snprintf(error, error_size, "%s", _(message));
 }
 
 int mail_application_send(const MailSendRequest *request,

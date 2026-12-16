@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "storage.h"
+#include "mailbox_service.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -47,6 +48,12 @@ static void test_v2_schema_migration(void)
     sqlite3_close(legacy);
     assert(storage_open(&db, path) == 0);
     assert(storage_account_count(db, &count) == 0 && count == 0);
+    sqlite3_stmt *column = NULL;
+    assert(sqlite3_prepare_v2(db,
+        "SELECT 1 FROM pragma_table_info('accounts') WHERE name='tls_ca_file'", -1,
+        &column, NULL) == SQLITE_OK);
+    assert(sqlite3_step(column) == SQLITE_ROW);
+    sqlite3_finalize(column);
     sqlite3_close(db);
     unlink(path);
     { char lock_path[sizeof(path) + 8]; (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path); unlink(lock_path); }
@@ -78,6 +85,35 @@ static void test_v3_oauth_migration(void)
     { char sidecar[sizeof(path) + 8];
       (void)snprintf(sidecar, sizeof(sidecar), "%s-wal", path); unlink(sidecar);
       (void)snprintf(sidecar, sizeof(sidecar), "%s-shm", path); unlink(sidecar); }
+}
+
+static void test_exported_v2_without_version(void)
+{
+    char path[] = "/tmp/mailcli-v2-exported-XXXXXX";
+    int fd = mkstemp(path);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *column = NULL;
+    assert(fd >= 0);
+    close(fd);
+    assert(sqlite3_open(path, &db) == SQLITE_OK);
+    storage_test_apply_key(db);
+    assert(sqlite3_exec(db,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,"
+        "imap_host TEXT NOT NULL,imap_port INTEGER NOT NULL,smtp_host TEXT NOT NULL,smtp_port INTEGER NOT NULL,"
+        "provider INTEGER NOT NULL DEFAULT 0,imap_security INTEGER NOT NULL DEFAULT 1,"
+        "smtp_security INTEGER NOT NULL DEFAULT 1);", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    assert(storage_open(&db, path) == 0);
+    assert(sqlite3_prepare_v2(db,
+        "SELECT 1 FROM pragma_table_info('accounts') WHERE name='tls_ca_file'", -1,
+        &column, NULL) == SQLITE_OK);
+    assert(sqlite3_step(column) == SQLITE_ROW);
+    sqlite3_finalize(column);
+    sqlite3_close(db);
+    unlink(path);
+    char lock_path[sizeof(path) + 8];
+    (void)snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    unlink(lock_path);
 }
 
 void test_storage_failures(void);
@@ -125,6 +161,7 @@ int main(void)
     test_storage_failures();
     test_v2_schema_migration();
     test_v3_oauth_migration();
+    test_exported_v2_without_version();
     assert(fd >= 0);
     close(fd);
     assert(storage_open(&db, path) == 0);
@@ -210,11 +247,16 @@ int main(void)
     assert(output_messages[0].category == MAIL_CATEGORY_PROMOTIONS);
     input_messages[0].uid = 53;
     input_messages[0].category = MAIL_CATEGORY_PURCHASES;
+    (void)snprintf(input_messages[0].body, sizeof(input_messages[0].body),
+        "Antes\n<!--[if false]><!-->\nDepois");
     assert(storage_messages_save_recent_mailbox(db, account.email, "Compras", 333,
         input_messages, 1) == 0);
     assert(storage_messages_load_recent_mailbox(db, account.email, "Compras",
         output_messages, 4, &output_count, &uidvalidity) == 0);
     assert(uidvalidity == 333 && output_count == 1 && output_messages[0].category == MAIL_CATEGORY_PURCHASES);
+    assert(mail_mailbox_load_recent(db, account.email, "Compras", output_messages, 4,
+        &output_count, &uidvalidity) == 0);
+    assert(output_count == 1 && strcmp(output_messages[0].body, "Antes\nDepois") == 0);
     assert(storage_mailboxes_load_cached(db, account.email, cached_mailboxes, 8,
         &cached_mailbox_count) == 0 && cached_mailbox_count == 3);
     int saw_inbox = 0, saw_archive = 0, saw_purchases = 0;

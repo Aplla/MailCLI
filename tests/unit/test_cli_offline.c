@@ -4,6 +4,7 @@
 #include "network.h"
 #include "oauth.h"
 #include "storage.h"
+#include "version.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -573,6 +574,43 @@ static void test_json_contract(void)
     assert(json_object_object_get_ex(root, "data", &data) &&
         json_object_is_type(data, json_type_array) && json_object_array_length(data) == 2);
     assert(strcmp(json_object_get_string(json_object_array_get_idx(data, 1)), "Sent Items") == 0);
+    json_object_put(root);
+    sqlite3 *feature_db = NULL;
+    assert(storage_open(&feature_db, storage_default_path()) == 0);
+    assert(storage_feature_save(feature_db, TEST_EMAIL, "filter", "Avisos \"A\"",
+        "sender@example.invalid", "", "", "") == 0);
+    assert(storage_feature_save(feature_db, TEST_EMAIL, "template", "Modelo é",
+        "Assunto", "Corpo", "", "") == 0);
+    assert(sqlite3_close(feature_db) == SQLITE_OK);
+    char *filters[] = {"mailcli", "--json", "filter", "list", TEST_EMAIL, NULL};
+    assert(run_cli_captured(5, filters, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 1);
+    assert(strcmp(json_object_get_string(json_object_array_get_idx(data, 0)), "Avisos \"A\"") == 0);
+    json_object_put(root);
+    char *templates[] = {"mailcli", "--json", "template", TEST_EMAIL, "list", NULL};
+    assert(run_cli_captured(5, templates, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 1);
+    assert(strcmp(json_object_get_string(json_object_array_get_idx(data, 0)), "Modelo é") == 0);
+    json_object_put(root);
+    char *version[] = {"mailcli", "--json", "--version", NULL};
+    assert(run_cli_captured(3, version, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_object_get_ex(data, "version", &field));
+    assert(strcmp(json_object_get_string(field), MAILCLI_VERSION) == 0);
+    json_object_put(root);
+    assert(storage_open(&feature_db, storage_default_path()) == 0);
+    assert(storage_feature_delete(feature_db, TEST_EMAIL, "filter", "Avisos \"A\"") == 0);
+    assert(storage_feature_delete(feature_db, TEST_EMAIL, "template", "Modelo é") == 0);
+    assert(sqlite3_close(feature_db) == SQLITE_OK);
+    assert(run_cli_captured(5, filters, output, sizeof(output)) == 0);
+    root = json_tokener_parse(output); assert(root);
+    assert(json_object_object_get_ex(root, "data", &data) &&
+        json_object_is_type(data, json_type_array) && json_object_array_length(data) == 0);
     json_object_put(root);
     char *bad[] = {"mailcli", "--json", "unknown", NULL};
     assert(run_cli_captured(3, bad, output, sizeof(output)) == 2);

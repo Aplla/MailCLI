@@ -27,10 +27,11 @@ O processo escreve **um objeto JSON** em stdout quando termina. O contrato é:
 
 `output` e `diagnostics` contêm texto localizado e escapado; não são campos
 estáveis para parsing. `data` contém arrays tipados para `accounts`, `contacts`,
-`folders`, `inbox` e `search` (os cinco selecionam `--format json`
-automaticamente). Contas são objetos com `email`, `display_name`, `imap_host`,
+`folders`, `inbox`, `search`, `filter list EMAIL` e `template EMAIL list`
+(essas listagens selecionam `--format json` automaticamente). `--version`
+retorna `data: {"version":"..."}`. Contas são objetos com `email`, `display_name`, `imap_host`,
 `imap_port`, `smtp_host` e `smtp_port`; contatos são objetos com `email`; pastas
-são strings. Mensagens são objetos com UID, flags e cabeçalhos/corpo em cache,
+são strings; filtros e modelos também são arrays de nomes. Mensagens são objetos com UID, flags e cabeçalhos/corpo em cache,
 incluindo a disponibilidade do corpo. Esses arrays usam JSON nativo e não
 dependem do texto localizado em `output`. Nos demais comandos, `data` é `null`.
 `--format csv|json` explícito continua disponível nas listagens, sem envelope

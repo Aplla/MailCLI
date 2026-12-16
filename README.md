@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/incoming-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/outgoing-SMTP-0B7285)
-![Version](https://img.shields.io/badge/version-2.2.0-2F9E44)
+![Version](https://img.shields.io/badge/version-2.4.0-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,6 +36,8 @@ The program connects to IMAP and SMTP servers, keeps a local cache for reading a
 | Interface | Keyboard and mouse support, multiple accounts, background refresh, and configurable shortcuts. |
 | Languages | English (`en_US`), Portuguese (`pt_BR`), and Spanish (`es_ES`) in the CLI and TUI. |
 
+MailCLI 2.4.0 improves encrypted-cache recovery tests, HTML message reading, offline-cache status, TUI navigation and structured CLI output. See the [changelog](CHANGELOG.md#240).
+
 MailCLI 2.2.0 shares mailbox services between CLI and TUI, runs network tasks through a bounded worker queue, and separates IMAP, SMTP and MIME modules. It stores per-mailbox UIDNEXT checkpoints and retains the previous cache when synchronization is incomplete. See the [changelog](CHANGELOG.md#220).
 
 MailCLI 2.0.0 adds a common CLI JSON envelope, visible cache availability, optional per-account IMAP APPEND for Sent copies, and local source/binary packages. A copy failure after SMTP acceptance is reported separately to prevent resending. See [release notes and remaining limitations](docs/RELEASE_2.0.0.md), [JSON scripting](docs/CLI_JSON.md) and [Sent configuration](docs/ENVIADOS.md).
@@ -57,14 +59,14 @@ MailCLI/
 
 ### Requirements
 
-Linux, a C17 compiler (GCC or Clang), GNU Make, and `pkg-config`. Development dependencies are ncursesw, SQLCipher, libcurl, json-c, OpenSSL, and libsecret (Secret Service).
+Linux, a C17 compiler (GCC or Clang), GNU Make, and `pkg-config`. Development dependencies are ncursesw, SQLCipher, libcurl, json-c, OpenSSL, libsecret, and libxml2. An active Secret Service provider such as gnome-keyring is needed to migrate existing cache keys and access saved OAuth credentials.
 
 On Debian and Ubuntu, install the dependencies and build:
 
 ```sh
 sudo apt update
 sudo apt install -y build-essential pkg-config libncurses-dev libsqlcipher-dev \
-  libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev
+  libcurl4-openssl-dev libglib2.0-dev libjson-c-dev libssl-dev libsecret-1-dev libxml2-dev
 
 git clone https://github.com/Aplla/MailCLI.git
 cd MailCLI
@@ -127,12 +129,14 @@ In the inbox, keys `1` through `6` switch between Primary, Social, Promotions, U
 
 The TUI also supports mouse navigation. Background synchronization fetches message headers; the full message body is loaded when you open a message. See the [usage and shortcuts guide](docs/UTILIZACAO.md) for more details.
 
+In the message view, drag to select and copy text with your terminal. The composer provides a multiline editor: Enter inserts a line, Shift+Enter sends, F2 schedules, and Esc saves the draft. F4 also sends on terminals that cannot distinguish Shift+Enter from Enter.
+
 ## Security and privacy
 
 - IMAP, SMTP, and OAuth connections use TLS with certificate validation.
 - Passwords, OAuth secrets, and refresh tokens are stored in the system credential vault when Secret Service is available. Without the vault, OAuth credentials are not persisted in plaintext.
-- The local SQLite cache is encrypted with SQLCipher; its random database key is stored in Secret Service. If the key vault is unavailable, the database does not fall back to plaintext. See [cache security](docs/CACHE_SECURITY.md).
-- The database and message cache are stored in `~/.local/share/mailcli/` (or `$XDG_DATA_HOME/mailcli/`) with private permissions. Encryption does not protect data while MailCLI is running or recover a cache if its Secret Service key is lost.
+- The local SQLite cache is encrypted with SQLCipher; a MailCLI master passphrase protects its random database key in a private `.key` file. Existing Secret Service keys require one-time access for migration. See [cache security](docs/CACHE_SECURITY.md).
+- The database and message cache are stored in `~/.local/share/mailcli/` (or `$XDG_DATA_HOME/mailcli/`) with private permissions. Encryption does not protect data while MailCLI is running; losing the master passphrase or `.key` file prevents cache recovery.
 - `mailcli config export` creates an AES-256-GCM encrypted backup protected by its own password. Keep that password safe; it is required to import the backup.
 - Do not share the local database, backup files, passwords, or tokens. MailCLI does not send credentials to this repository.
 
