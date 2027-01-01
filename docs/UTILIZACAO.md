@@ -29,7 +29,7 @@ precisa acessar a chave antiga no Secret Service. Ative o serviço
 migração; depois o cache usa a senha mestra do MailCLI. A mensagem “The name is
 not activatable” indica ausência desse serviço na sessão D-Bus.
 
-Em terminais UTF-8, as listas, detalhes e confirmações dos comandos usam molduras Unicode, como em `mailcli accounts`. `MAILCLI_UI=plain` seleciona a saída simples; `MAILCLI_UI=unicode` força as molduras.
+Em terminais UTF-8, as saídas legíveis dos comandos usam molduras Unicode, como em `mailcli accounts`. Em terminais sem UTF-8, o CLI mantém a saída simples. JSON e CSV permanecem sem molduras para uso em scripts.
 
 `mailcli inbox EMAIL` mostra Principal por padrão. Use `-m` para Principal, `-s` para Social, `-o` para Promoções, `-u` para Atualizações ou `-f` para Fóruns. A categoria Compras continua disponível com `--category compras`.
 

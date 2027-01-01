@@ -154,10 +154,8 @@ static void print_help(const char *program)
             strcmp(language, "es_ES") == 0 ? "│  mailcli send EMAIL --help — Muestra plantillas y programación.             │" : "│  mailcli send EMAIL --help — Show templates and scheduling.                 │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  Use --yes para confirmar envios sem interação.                             │" :
             strcmp(language, "es_ES") == 0 ? "│  Use --yes para confirmar envíos sin interacción.                           │" : "│  Use --yes to confirm sends without interaction.                            │");
-        puts(strcmp(language, "pt_BR") == 0 ? "│  MAILCLI_UI=plain desativa as molduras.                                     │" :
-            strcmp(language, "es_ES") == 0 ? "│  MAILCLI_UI=plain desactiva los marcos.                                     │" : "│  MAILCLI_UI=plain disables frames.                                          │");
-        puts(strcmp(language, "pt_BR") == 0 ? "│  MAILCLI_UI=unicode força molduras Unicode.                                 │" :
-            strcmp(language, "es_ES") == 0 ? "│  MAILCLI_UI=unicode fuerza los marcos Unicode.                              │" : "│  MAILCLI_UI=unicode forces Unicode frames.                                  │");
+        puts(strcmp(language, "pt_BR") == 0 ? "│  Molduras são usadas em terminais UTF-8.                                    │" :
+            strcmp(language, "es_ES") == 0 ? "│  Se usan marcos en terminales UTF-8.                                        │" : "│  Frames are used in UTF-8 terminals.                                        │");
         puts(strcmp(language, "pt_BR") == 0 ? "│  mailcli --json COMANDO ... — Saída JSON para scripts.                      │" :
             strcmp(language, "es_ES") == 0 ? "│  mailcli --json COMANDO ... — Salida JSON para scripts.                     │" :
             "│  mailcli --json COMMAND ... — JSON output for scripts.                      │");
@@ -208,8 +206,7 @@ static void print_help(const char *program)
     printf("  %-40s %s\n", "--version", _("Mostra a versão instalada."));
     printf("  %-40s %s\n", "-l LOCALE", _("Altera o idioma (en_US, pt_BR, es_ES)."));
     putchar('\n'); puts(_("Use --tui para abrir a interface interativa."));
-    puts(_("No terminal UTF-8, as listas e os resultados usam molduras Unicode."));
-    puts(_("MAILCLI_UI=plain desativa as molduras; MAILCLI_UI=unicode força esse visual."));
+    puts(_("As saídas legíveis usam molduras em terminais UTF-8."));
     puts(_("Senhas não são exibidas; tokens OAuth ficam no cofre de credenciais do sistema."));
 }
 
@@ -611,10 +608,7 @@ static int terminal_columns(void)
 
 static int unicode_ui_enabled(void)
 {
-    const char *choice = getenv("MAILCLI_UI");
-    if (choice != NULL && strcmp(choice, "plain") == 0) return 0;
-    if (choice != NULL && (strcmp(choice, "unicode") == 0 || strcmp(choice, "nerd") == 0)) return 1;
-    if (!isatty(STDOUT_FILENO)) return 0;
+    if (cli_machine_output) return 0;
     const char *locale = setlocale(LC_CTYPE, NULL);
     return locale != NULL && (strstr(locale, "UTF-8") != NULL ||
         strstr(locale, "utf8") != NULL || strstr(locale, "UTF8") != NULL);
@@ -623,9 +617,7 @@ static int unicode_ui_enabled(void)
 static int terminal_colors_enabled(void)
 {
     const char *term = getenv("TERM");
-    const char *ui = getenv("MAILCLI_UI");
     return isatty(STDOUT_FILENO) && getenv("NO_COLOR") == NULL &&
-        (ui == NULL || strcmp(ui, "plain") != 0) &&
         term != NULL && strcmp(term, "dumb") != 0;
 }
 
@@ -3075,6 +3067,7 @@ static void print_command_help(const char *command)
 
 static int cli_dispatch(int argc, char **argv)
 {
+    if (getenv("MAILCLI_MACHINE_OUTPUT") != NULL) cli_machine_output = 1;
     (void)setlocale(LC_CTYPE, "");
     if (argc >= 2 && (strcmp(argv[1], "-l") == 0 || strcmp(argv[1], "--language") == 0)) {
         if (argc == 2) {

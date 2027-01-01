@@ -124,7 +124,7 @@ int cli_json_run(int argc, char **argv, int (*dispatch)(int, char **))
             if (input < 0 || dup2(input, STDIN_FILENO) < 0) _exit(1);
             close(input);
         }
-        if (setenv("MAILCLI_UI", "plain", 1) != 0 ||
+        if (setenv("MAILCLI_MACHINE_OUTPUT", "1", 1) != 0 ||
             setenv("MAILCLI_NONINTERACTIVE", "1", 1) != 0) _exit(1);
         int code = dispatch(child_argc, arguments);
         (void)fflush(NULL);

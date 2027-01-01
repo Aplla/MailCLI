@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <pthread.h>
 
@@ -146,6 +147,74 @@ static int append_base64(char *message, size_t capacity, size_t *message_length,
     return 0;
 }
 
+static int append_subject_header(char *message, size_t capacity, size_t *message_length,
+                                 const char *subject)
+{
+    int needs_encoding = 0;
+    for (const unsigned char *p = (const unsigned char *)subject; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return -1;
+        if (*p >= 0x80) needs_encoding = 1;
+    }
+    if (needs_encoding && !g_utf8_validate(subject, -1, NULL)) return -1;
+    if (append_message(message, capacity, message_length, "Subject: ", 9) != 0) return -1;
+    if (!needs_encoding) {
+        return append_message(message, capacity, message_length, subject, strlen(subject)) == 0 &&
+            append_message(message, capacity, message_length, "\r\n", 2) == 0 ? 0 : -1;
+    }
+
+    size_t subject_length = strlen(subject), offset = 0;
+    int first_word = 1;
+    while (offset < subject_length) {
+        size_t chunk_length = subject_length - offset;
+        if (chunk_length > 45) {
+            chunk_length = 45;
+            while (chunk_length > 0 &&
+                (((unsigned char)subject[offset + chunk_length] & 0xc0U) == 0x80U))
+                --chunk_length;
+            if (chunk_length == 0) return -1;
+        }
+        unsigned char encoded[64];
+        int encoded_length = EVP_EncodeBlock(encoded,
+            (const unsigned char *)subject + offset, (int)chunk_length);
+        if (encoded_length <= 0 || (size_t)encoded_length >= sizeof(encoded)) return -1;
+        char word[80];
+        int word_length = snprintf(word, sizeof(word), "=?UTF-8?B?%.*s?=",
+            encoded_length, (const char *)encoded);
+        if (word_length < 0 || (size_t)word_length >= sizeof(word)) return -1;
+        const char *separator = first_word ? "" : "\r\n ";
+        size_t separator_length = first_word ? 0 : 3;
+        if (append_message(message, capacity, message_length, separator, separator_length) != 0 ||
+            append_message(message, capacity, message_length, word, (size_t)word_length) != 0)
+            return -1;
+        first_word = 0;
+        offset += chunk_length;
+    }
+    return append_message(message, capacity, message_length, "\r\n", 2);
+}
+
+static int append_base64_text(char *message, size_t capacity, size_t *message_length,
+                              const char *body)
+{
+    size_t body_length = strlen(body);
+    unsigned char normalized[16386];
+    size_t normalized_length = 0;
+    for (size_t i = 0; i < body_length; ++i) {
+        if (body[i] == '\r') continue;
+        if (body[i] == '\n') normalized[normalized_length++] = '\r';
+        normalized[normalized_length++] = (unsigned char)body[i];
+    }
+    if (normalized_length < 2 || normalized[normalized_length - 2] != '\r' ||
+        normalized[normalized_length - 1] != '\n') {
+        normalized[normalized_length++] = '\r';
+        normalized[normalized_length++] = '\n';
+    }
+    int result = append_base64(message, capacity, message_length,
+        normalized, normalized_length);
+    volatile unsigned char *wipe = normalized;
+    for (size_t i = 0; i < sizeof(normalized); ++i) wipe[i] = 0;
+    return result;
+}
+
 int network_smtp_send_with_copy(const Account *account, const char *username, const char *secret,
                       int oauth2, const char *recipient, const char *subject,
                       const char *body, const char *in_reply_to,
@@ -226,34 +295,29 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
             offset += (size_t)snprintf(boundary + offset, sizeof(boundary) - offset,
                                        "%02x", random_boundary[i]);
     } else (void)snprintf(boundary, sizeof(boundary), "mailcli-%lu", (unsigned long)now);
-    int header_length;
-    if (has_attachment) {
-        header_length = snprintf(message, message_capacity,
-            "Date: %s\r\nFrom: <%s>\r\nTo: <%s>\r\nSubject: %s\r\n%s"
-            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n"
-            "--%s\r\nContent-Type: text/plain; charset=UTF-8\r\n"
-            "Content-Transfer-Encoding: 8bit\r\n\r\n",
-            date, account->email, recipient, subject, thread_headers, boundary, boundary);
-    } else {
-        header_length = snprintf(message, message_capacity,
-            "Date: %s\r\nFrom: <%s>\r\nTo: <%s>\r\nSubject: %s\r\n%s"
-            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n"
-            "Content-Transfer-Encoding: 8bit\r\n\r\n",
-            date, account->email, recipient, subject, thread_headers);
-    }
+    int header_length = snprintf(message, message_capacity,
+        "Date: %s\r\nFrom: <%s>\r\nTo: <%s>\r\n",
+        date, account->email, recipient);
     if (header_length < 0 || (size_t)header_length >= message_capacity) goto cleanup;
     message_length = (size_t)header_length;
-    for (size_t i = 0; body[i]; ++i) {
-        if (body[i] == '\r') continue;
-        if (body[i] == '\n' && append_message(message, message_capacity,
-                &message_length, "\r", 1) != 0) goto cleanup;
-        if (append_message(message, message_capacity, &message_length, body + i, 1) != 0)
-            goto cleanup;
+    if (append_subject_header(message, message_capacity, &message_length, subject) != 0 ||
+        append_message(message, message_capacity, &message_length,
+            thread_headers, strlen(thread_headers)) != 0)
+        goto cleanup;
+    int mime_header_length;
+    if (has_attachment) {
+        mime_header_length = snprintf(message + message_length, message_capacity - message_length,
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n"
+            "--%s\r\nContent-Type: text/plain; charset=UTF-8\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\n", boundary, boundary);
+    } else {
+        mime_header_length = snprintf(message + message_length, message_capacity - message_length,
+            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\n");
     }
-    if (message_length < 2 || message[message_length - 2] != '\r' || message[message_length - 1] != '\n') {
-        if (append_message(message, message_capacity, &message_length, "\r\n", 2) != 0)
-            goto cleanup;
-    }
+    if (mime_header_length < 0 || (size_t)mime_header_length >= message_capacity - message_length) goto cleanup;
+    message_length += (size_t)mime_header_length;
+    if (append_base64_text(message, message_capacity, &message_length, body) != 0) goto cleanup;
     if (has_attachment) {
         char attachment_headers[768];
         int attachment_headers_length = snprintf(attachment_headers, sizeof(attachment_headers),

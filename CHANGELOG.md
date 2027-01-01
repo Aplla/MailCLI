@@ -1,16 +1,11 @@
 # Changelog
 
-## 2.4.3
+## 2.4.4
 
-- Check credential-vault cleanup after failed backup imports and report when compensation leaves possible credentials behind.
-
-## 2.4.2
-
-- Cancel encrypted backup export when the credential vault reports an access error instead of silently omitting credentials.
-
-## 2.4.1
-
-- Release attachment buffers through the shared SMTP cleanup path when URL formatting or message allocation fails.
+- Frame human-readable CLI output in UTF-8 environments regardless of redirection; keep non-UTF-8 terminals and machine-readable JSON/CSV plain.
+- Cancel encrypted backup export when the credential vault reports an access error instead of silently omitting credentials, and report credential cleanup failures after unsuccessful imports.
+- Release SMTP attachment buffers through the shared cleanup path after early errors.
+- Encode UTF-8 subjects with RFC 2047 and text bodies as MIME Base64 so SMTP delivery does not depend on 8BITMIME.
 
 ## 2.4.0
 

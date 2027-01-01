@@ -1093,7 +1093,8 @@ static void run_smtp_send_case(const char *certificate_path, const char *key_pat
         assert(strstr(server.received_message, "From: <sender@example.invalid>\r\n") != NULL);
         assert(strstr(server.received_message, "To: <recipient@example.invalid>\r\n") != NULL);
         assert(strstr(server.received_message, "Subject: SMTP integration test\r\n") != NULL);
-        assert(strstr(server.received_message, "First line\r\nSecond line\r\n") != NULL);
+        assert(strstr(server.received_message, "Content-Transfer-Encoding: base64\r\n") != NULL);
+        assert(strstr(server.received_message, "Rmlyc3QgbGluZQ0KU2Vjb25kIGxpbmUNCg==\r\n") != NULL);
         if (attachment_path != NULL) {
             assert(strstr(server.received_message, "Content-Type: multipart/mixed;") != NULL);
             assert(strstr(server.received_message,

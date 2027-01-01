@@ -79,14 +79,15 @@ with tempfile.TemporaryDirectory(prefix="mailcli-i18n-") as temporary:
     binary = ROOT / "build/mailcli"
     for locale, expected, framed, diagnostic in (
         ("en_US", "GETTING STARTED", "JSON output for scripts", "JSON is available"),
-        ("pt_BR", "COMO COMEÇAR", "Saída JSON para scripts", "JSON está disponível"),
-        ("es_ES", "PRIMEROS PASOS", "Salida JSON para scripts", "JSON está disponible"),
+        ("pt_BR", "INÍCIO", "Saída JSON para scripts", "JSON está disponível"),
+        ("es_ES", "INICIO", "Salida JSON para scripts", "JSON está disponible"),
     ):
         subprocess.run([binary, "-l", locale], env=env, check=True,
                        capture_output=True, text=True)
         result = subprocess.run([binary, "--help"], env=env, check=True,
                                 capture_output=True, text=True)
         assert expected in result.stdout, (locale, result.stdout)
+        assert "╭" in result.stdout, (locale, result.stdout)
         unicode_env = dict(env, MAILCLI_UI="unicode")
         result = subprocess.run([binary, "--help"], env=unicode_env, check=True,
                                 capture_output=True, text=True)
