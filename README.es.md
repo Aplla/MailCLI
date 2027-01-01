@@ -7,7 +7,7 @@
 ![C17](https://img.shields.io/badge/C-C17-A8B9CC?logo=c&logoColor=white)
 ![IMAP](https://img.shields.io/badge/recepción-IMAP-246BCE)
 ![SMTP](https://img.shields.io/badge/envío-SMTP-0B7285)
-![Versión](https://img.shields.io/badge/versión-2.4.2-2F9E44)
+![Versión](https://img.shields.io/badge/versión-2.4.3-2F9E44)
 
 [English](README.md) · [Português](README.pt-BR.md) · [Español](README.es.md)
 
@@ -36,7 +36,7 @@ El programa se conecta a servidores IMAP y SMTP, mantiene una caché local para 
 | Interfaz | Uso con teclado y ratón, varias cuentas, actualización en segundo plano y atajos configurables. |
 | Idiomas | Inglés (`en_US`), portugués (`pt_BR`) y español (`es_ES`) en CLI y TUI. |
 
-MailCLI 2.4.2 cancela la exportación de la copia de seguridad cuando no puede leer el almacén de credenciales. Consulta el [changelog](CHANGELOG.md#242).
+MailCLI 2.4.3 informa cuando falla la limpieza de credenciales tras una importación de copia de seguridad fallida. Consulta el [changelog](CHANGELOG.md#243).
 
 MailCLI 2.2.0 comparte servicios de buzón entre CLI y TUI, ejecuta tareas de red en una cola limitada de workers y separa los módulos IMAP, SMTP y MIME. También mantiene checkpoints UIDNEXT por buzón y conserva la caché anterior cuando la sincronización queda incompleta. Consulta el [changelog](CHANGELOG.md#220).
 

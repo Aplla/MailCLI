@@ -363,15 +363,22 @@ int oauth_client_secret_configured(const char *email)
     return 1;
 }
 
-void oauth_forget(const char *email)
+int oauth_forget(const char *email)
 {
+    if (email == NULL) return -1;
     char key[512]; account_key(email,key);
     if (email != NULL && strcmp(email, session_cache_email) == 0) oauth_clear_session_cache();
-    (void)secret_password_clear_sync(&token_schema, NULL, NULL, "account", key, "kind", "refresh", NULL);
-    (void)secret_password_clear_sync(&token_schema, NULL, NULL, "account", key, "kind", "client-secret", NULL);
-    (void)secret_password_clear_sync(&token_schema, NULL, NULL, "account", key, "kind", "password", NULL);
-    (void)secret_password_clear_sync(&token_schema, NULL, NULL, "account", key, "kind", "login-mode", NULL);
-    (void)secret_password_clear_sync(&token_schema, NULL, NULL, "account", key, "kind", "client-secret-configured", NULL);
+    static const char *const kinds[] = {
+        "refresh", "client-secret", "password", "login-mode", "client-secret-configured"
+    };
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        GError *error = NULL;
+        if (!secret_password_clear_sync(&token_schema, operation_cancellable(), &error,
+                "account", key, "kind", kinds[i], NULL)) failed = 1;
+        if (error != NULL) g_error_free(error);
+    }
+    return failed ? -1 : 0;
 }
 int oauth_set_client_secret(const char *email, const char *secret)
 { return secret == NULL || secret[0] == '\0' ? 0 : secret_put(email, "client-secret", secret); }

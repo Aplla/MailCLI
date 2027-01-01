@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.3
+
+- Check credential-vault cleanup after failed backup imports and report when compensation leaves possible credentials behind.
+
 ## 2.4.2
 
 - Cancel encrypted backup export when the credential vault reports an access error instead of silently omitting credentials.

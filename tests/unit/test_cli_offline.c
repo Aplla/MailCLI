@@ -103,9 +103,10 @@ int __wrap_oauth_credential_import(const char *email, const char *kind, const ch
     return 0;
 }
 
-void __wrap_oauth_forget(const char *email)
+int __wrap_oauth_forget(const char *email)
 {
     (void)email;
+    return 0;
 }
 
 int __wrap_network_imap_authenticate(const Account *account, const char *username,

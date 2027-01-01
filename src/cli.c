@@ -486,7 +486,7 @@ static int account_command(int argc, char **argv)
         result = print_accounts(db, argc == 4) == 0 ? 0 : 1;
     } else if (strcmp(argv[1], "account-remove") == 0) {
         if (storage_account_remove(db, argv[2]) == 0) {
-            oauth_forget(argv[2]);
+            (void)oauth_forget(argv[2]);
             print_notice("SUCESSO", "Conta removida.");
             result = 0;
         } else {

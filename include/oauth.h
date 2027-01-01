@@ -26,7 +26,7 @@ int oauth_authorize(sqlite3 *db, const Account *account, char *access_token,
 int oauth_authorize_with_client_secret(sqlite3 *db, const Account *account,
                     const char *client_secret_override, char *access_token,
                     size_t token_capacity, char *error, size_t error_capacity);
-void oauth_forget(const char *email);
+int oauth_forget(const char *email);
 int oauth_set_client_secret(const char *email, const char *secret);
 int oauth_password_load(const char *email, char *password, size_t capacity);
 int oauth_password_store(const char *email, const char *password);

@@ -347,12 +347,16 @@ static int backup_import(sqlite3 *db, const char *path, const char *passphrase, 
         report->imported = imported;
         result = 0;
     } else {
+        int compensation_failed = 0;
         for (size_t i = 0; i < imported; ++i) {
             struct json_object *item = json_object_array_get_idx(accounts, i), *field = NULL;
-            if (item && json_object_object_get_ex(item, "email", &field)) oauth_forget(json_object_get_string(field));
+            if (item && json_object_object_get_ex(item, "email", &field) &&
+                oauth_forget(json_object_get_string(field)) != 0) compensation_failed = 1;
         }
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        backup_error(report, _("A importação falhou; nenhuma conta foi adicionada."));
+        backup_error(report, compensation_failed
+            ? _("A importação falhou; algumas credenciais podem ter permanecido no cofre.")
+            : _("A importação falhou; nenhuma conta foi adicionada."));
     }
 import_done:
     if (file) fclose(file);

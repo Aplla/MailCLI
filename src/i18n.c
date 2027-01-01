@@ -702,6 +702,7 @@ static const Translation translations[] = {
     {"O backup contém uma conta que já está cadastrada.", "The backup contains an account that is already configured.", "El respaldo contiene una cuenta ya registrada."},
     {"%zu conta(s) importada(s).", "%zu account(s) imported.", "%zu cuenta(s) importada(s)."},
     {"A importação falhou; nenhuma conta foi adicionada.", "Import failed; no accounts were added.", "Falló la importación; no se añadió ninguna cuenta."},
+    {"A importação falhou; algumas credenciais podem ter permanecido no cofre.", "Import failed; some credentials may remain in the vault.", "Falló la importación; algunas credenciales pueden permanecer en el almacén."},
     {"Uso: mailcli config export|import ARQUIVO", "Usage: mailcli config export|import FILE", "Uso: mailcli config export|import ARCHIVO"},
     {"Uso: mailcli signature EMAIL show|set TEXTO|clear", "Usage: mailcli signature EMAIL show|set TEXT|clear", "Uso: mailcli signature EMAIL show|set TEXTO|clear"},
     {"Nenhuma assinatura configurada.", "No signature configured.", "No hay una firma configurada."},
