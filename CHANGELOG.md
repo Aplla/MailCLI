@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.6
+
+- Use an ASCII separator between inbox columns when the terminal locale does not support UTF-8.
+
 ## 2.4.5
 
 - Avoid emitting Unicode box-drawing characters in the plain non-UTF-8 inbox heading; retain the localized message count in ASCII-compatible output.

@@ -676,7 +676,8 @@ int main(void)
     assert(setlocale(LC_ALL, "C") != NULL);
     assert(run_cli_captured(4, offline_args, output, sizeof(output)) == 0);
     assert(strstr(output, "Offline cached subject") != NULL);
-    assert(strstr(output, "╭") == NULL && strstr(output, "╰") == NULL);
+    assert(strstr(output, "╭") == NULL && strstr(output, "╰") == NULL &&
+        strstr(output, "│") == NULL);
     assert(setenv("LC_ALL", "C.UTF-8", 1) == 0);
     assert(setlocale(LC_ALL, "C.UTF-8") != NULL);
 

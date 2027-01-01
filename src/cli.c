@@ -1284,7 +1284,7 @@ static void print_message_row(const MailMessage *message)
         message->is_starred ? _("  ★ Sinalizada") : "", reset);
     fputs("   ", stdout);
     print_safe_clipped(date, date_width);
-    fputs("  │  ", stdout);
+    fputs("  |  ", stdout);
     print_safe_clipped(from, from_width);
     fputs("\n   ", stdout);
     print_safe_clipped(subject, subject_width);
