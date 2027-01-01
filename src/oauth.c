@@ -390,9 +390,29 @@ static int credential_kind_valid(const char *kind)
 int oauth_credential_export(const char *email, const char *kind, char *value, size_t capacity)
 {
     if (!credential_kind_valid(kind) || email == NULL || value == NULL || capacity == 0) return -1;
-    char *stored = secret_get_session(email, kind);
+    char *stored = NULL;
+    GError *lookup_error = NULL;
     value[0] = '\0';
-    if (stored == NULL) return 1;
+    if (strcmp(email, session_cache_email) == 0 &&
+        (strcmp(kind, "refresh") == 0 || strcmp(kind, "client-secret") == 0)) {
+        const char *cached = strcmp(kind, "refresh") == 0
+            ? session_refresh_token : session_client_secret;
+        if (cached[0] != '\0') stored = g_strdup(cached);
+    }
+    if (stored == NULL) {
+        char key[512];
+        account_key(email, key);
+        stored = secret_password_lookup_sync(&token_schema, operation_cancellable(),
+            &lookup_error, "account", key, "kind", kind, NULL);
+    }
+    if (stored == NULL) {
+        if (lookup_error != NULL) {
+            g_error_free(lookup_error);
+            return -2;
+        }
+        return 1;
+    }
+    if (lookup_error != NULL) g_error_free(lookup_error);
     size_t length = strlen(stored);
     int result = length < capacity ? 0 : -1;
     if (result == 0) memcpy(value, stored, length + 1);

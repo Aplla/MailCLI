@@ -146,8 +146,16 @@ int mail_backup_export(sqlite3 *db, const char *path, const char *passphrase, Ma
         json_object_object_add(item, "smtp_security", json_object_new_int(account.smtp_security));
         for (size_t j = 0; j < sizeof(credential_kinds) / sizeof(credential_kinds[0]); ++j) {
             char value[8192] = {0};
-            if (oauth_credential_export(email, credential_kinds[j], value, sizeof(value)) == 0)
+            int credential_result = oauth_credential_export(email, credential_kinds[j], value, sizeof(value));
+            if (credential_result == 0) {
                 backup_put_string(credentials, credential_kinds[j], value);
+            } else if (credential_result != 1) {
+                OPENSSL_cleanse(value, sizeof(value));
+                backup_error(report, _("Não foi possível ler uma credencial do cofre; o backup foi cancelado."));
+                json_object_put(credentials);
+                json_object_put(item);
+                goto export_done;
+            }
             OPENSSL_cleanse(value, sizeof(value));
         }
         json_object_object_add(item, "credentials", credentials);

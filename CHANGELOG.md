@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.2
+
+- Cancel encrypted backup export when the credential vault reports an access error instead of silently omitting credentials.
+
 ## 2.4.1
 
 - Release attachment buffers through the shared SMTP cleanup path when URL formatting or message allocation fails.
