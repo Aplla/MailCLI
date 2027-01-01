@@ -692,6 +692,7 @@ static const Translation translations[] = {
     {"Não foi possível gravar o backup criptografado.", "Could not write the encrypted backup.", "No se pudo guardar el respaldo cifrado."},
     {"Não foi possível ler uma credencial do cofre; o backup foi cancelado.", "Could not read a credential from the vault; the backup was cancelled.", "No se pudo leer una credencial del almacén; se canceló la copia de seguridad."},
     {"As saídas legíveis usam molduras em terminais UTF-8.", "Human-readable output uses frames in UTF-8 terminals.", "La salida legible usa marcos en terminales UTF-8."},
+    {"Inbox: %s (%zu of %zu messages)", "Caixa de entrada: %s (%zu de %zu mensagens)", "Bandeja de entrada: %s (%zu de %zu mensajes)"},
     {"Backup criptografado exportado.", "Encrypted backup exported.", "Respaldo cifrado exportado."},
     {"Não foi possível abrir o arquivo de backup.", "Could not open the backup file.", "No se pudo abrir el archivo de respaldo."},
     {"Arquivo de backup inválido.", "Invalid backup file.", "Archivo de respaldo no válido."},

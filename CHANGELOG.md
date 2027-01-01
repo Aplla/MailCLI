@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.5
+
+- Avoid emitting Unicode box-drawing characters in the plain non-UTF-8 inbox heading; retain the localized message count in ASCII-compatible output.
+
 ## 2.4.4
 
 - Frame human-readable CLI output in UTF-8 environments regardless of redirection; keep non-UTF-8 terminals and machine-readable JSON/CSV plain.

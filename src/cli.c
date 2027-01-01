@@ -1620,13 +1620,10 @@ static int cli_inbox_command(int argc, char **argv, int remote_search)
             box_line("───────────────────────────────────────────────────────────────────────────");
         } else {
             if (colors) fputs("\033[1;34m", stdout);
-            fputs("╭─ CAIXA DE ENTRADA · ", stdout);
-            int mailbox_width = terminal_columns() - 25;
-            if (mailbox_width < 1) mailbox_width = 1;
-            (void)print_safe_clipped(mailbox, mailbox_width);
+            printf(_("Inbox: %s (%zu of %zu messages)"), mailbox, displayed, count);
             if (colors) fputs("\033[0m", stdout);
-            printf("\n╰─ %zu de %zu mensagem%s\n\n", displayed, count,
-                count == 1 ? "" : "s");
+            putchar('\n');
+            putchar('\n');
         }
         for (size_t i = 0; i < count && shown < limit; ++i) {
             if (message_is_snoozed(session.db, session.email, mailbox, messages[i].uid) ||
