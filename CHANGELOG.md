@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.1
+
+- Release attachment buffers through the shared SMTP cleanup path when URL formatting or message allocation fails.
+
 ## 2.4.0
 
 - Exercise the real master-passphrase key-file path with disposable caches: wrong passphrase, missing key file, interrupted plaintext migration and recovery; document consistent backup and restore of the database, key file and WAL.

@@ -1,4 +1,4 @@
 #ifndef MAILCLI_VERSION_H
 #define MAILCLI_VERSION_H
-#define MAILCLI_VERSION "2.4.0"
+#define MAILCLI_VERSION "2.4.1"
 #endif

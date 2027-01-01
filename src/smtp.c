@@ -193,7 +193,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     int url_length = snprintf(url, sizeof(url), "%s://%s:%d", scheme, account->smtp_host, account->smtp_port);
     if (url_length < 0 || (size_t)url_length >= sizeof(url)) {
         if (error && error_size) (void)snprintf(error, error_size, _("Endereço SMTP muito longo."));
-        return -1;
+        goto cleanup;
     }
     /* Every LF in the plain-text body is expanded to CRLF below.  Reserve
        the worst case so the MIME body is never silently truncated. */
@@ -207,7 +207,7 @@ int network_smtp_send_with_copy(const Account *account, const char *username, co
     message = malloc(message_capacity);
     if (message == NULL) {
         if (error && error_size) (void)snprintf(error, error_size, _("Memória insuficiente para montar o e-mail."));
-        return -1;
+        goto cleanup;
     }
     time_t now = time(NULL);
     struct tm utc;
